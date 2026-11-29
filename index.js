@@ -1714,7 +1714,7 @@ app.get('/health', (req, res) => res.json({
 /* ========== [CORREO BONUGIFT 2026-11-09] Envío del correo del código ========== */
 const BONUGIFT_IMG_CORREO = 'https://i.ibb.co/wZXNvvXy/bonugift-1000-correo.jpg';
 const BONUGIFT_SITIO = 'https://xn--bon-joa.com';
-const BONUGIFT_PROMO_FIN = '15 de diciembre de 2026';
+const BONUGIFT_PROMO_FIN = '15 de febrero de 2027';
 
 function correoBonuGiftHTMLServer(email, codigo, montoTxt, nombre) {
     const saludo = nombre ? 'Hola ' + sanitize(nombre) + ' \uD83D\uDC4B' : '\u00A1Hola! \uD83D\uDC4B';
@@ -5499,4 +5499,15 @@ process.on('unhandledRejection', (reason) => {
 });
 /* ========== [AUTOREPARADOR BONU 2026-11-13] fin ========== */
 
-module.exports = { app, io, emitNewOrder, emitPaymentFailed, emitLowStock, emitNewVendor };
+module.exports = { app, io, emitNewOrder, emitPaymentFailed, emitLowStock, emitNewVendor };/* ========== [AGENTE WHATSAPP BONU 2026-11-30] inicio ========== */
+/* El agente de ventas atiende tu WhatsApp (el que escanees en /agente-qr),
+   responde a los clientes, muestra productos con su precio BonüGift y te
+   avisa a tu 644 cuando alguien pide hablar contigo. Si este archivo o sus
+   librerías no estuvieran, el backend sigue funcionando normal. */
+try {
+    require('./agente-bonu.js')(app);
+    console.log('[AGENTE BONU] cargado — rutas /agente-qr y /agente-estado activas');
+} catch (e) {
+    console.log('[AGENTE BONU] no se pudo cargar (el backend sigue normal):', e && e.message ? e.message : e);
+}
+/* ========== [AGENTE WHATSAPP BONU 2026-11-30] fin ========== */
