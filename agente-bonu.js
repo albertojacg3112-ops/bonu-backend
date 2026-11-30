@@ -32,7 +32,7 @@ const {
 } = require('@whiskeysockets/baileys');
 
 /* ----------------------------- constantes ---------------------------------- */
-const VERSION_AGENTE = '8.2';
+const VERSION_AGENTE = '8.3';
 const CLAVE_DEFECTO = 'AGB-74K2-9013';
 const PROYECTO_FS = process.env.FIRESTORE_PROJECT_ID || 'bonumktp';
 const LLAVE_FS = process.env.FB_API_KEY || 'AIzaSyDtD_yOJgAJ5LvsIU-0zB5gEBiVJWsq7bE';
@@ -116,7 +116,10 @@ function crearEstadoSesion(firestoreAdmin) {
     cargado = true;
     if (firestoreAdmin) {
       try {
-        const snap = await firestoreAdmin.collection('config').doc('agenteWA').get();
+        const snap = await Promise.race([
+          firestoreAdmin.collection('config').doc('agenteWA').get(),
+          new Promise((_, rej) => setTimeout(() => rej(new Error('timeout leyendo sesion de Firestore')), 8000))
+        ]);
         if (snap.exists && snap.data() && snap.data().json) {
           const datos = JSON.parse(snap.data().json, BufferJSON.reviver);
           if (datos && datos.creds) { creds = datos.creds; keys = datos.keys || {}; recuperada = true; }
@@ -133,7 +136,8 @@ function crearEstadoSesion(firestoreAdmin) {
       fs.writeFileSync(ARCHIVO_SESION_LOCAL, JSON.stringify({ creds, keys }, BufferJSON.replacer));
     } catch (e) { console.error('[AGENTE] sesion local:', e.message); }
     if (!firestoreAdmin) return;
-    const json = JSON.stringify({ creds, keys }, BufferJSON.replacer);
+    let json;
+    try { json = JSON.stringify({ creds, keys }, BufferJSON.replacer); } catch (e) { console.error('[AGENTE] sesion no serializable:', e.message); return; }
     firestoreAdmin.collection('config').doc('agenteWA')
       .set({ json, actualizado: new Date().toISOString() })
       .catch((e) => console.error('[AGENTE] Firestore guardar sesion:', e.message));
@@ -145,13 +149,16 @@ function crearEstadoSesion(firestoreAdmin) {
   }
 
   async function borrar() {
-    creds = null;
+    // IMPORTANTE: nunca dejar creds en null. Baileys necesita un objeto creds
+    // valido en cada reconexion; se borra el almacen y se genera sesion nueva.
+    creds = initAuthCreds();
     keys = {};
     recuperada = false;
     try { if (fs.existsSync(ARCHIVO_SESION_LOCAL)) fs.unlinkSync(ARCHIVO_SESION_LOCAL); } catch (e) {}
     if (firestoreAdmin) {
       try { await firestoreAdmin.collection('config').doc('agenteWA').delete(); } catch (e) {}
     }
+    guardarTodo();
   }
 
   const state = {
@@ -366,6 +373,12 @@ async function conectar() {
     ESTADO.codigoVinculacion = null;
     ESTADO.intentosPairing = 0;
 
+    // blindaje: nunca entrar a makeWASocket sin creds validos
+    if (!ESTADO.sesion.state.creds || typeof ESTADO.sesion.state.creds !== 'object') {
+      console.error('[AGENTE] creds nulos detectados, regenerando sesion nueva');
+      await ESTADO.sesion.borrar();
+    }
+
     const sock = makeWASocket({
       version,
       auth: ESTADO.sesion.state,
@@ -387,13 +400,20 @@ async function conectar() {
           const yaRegistrado = ESTADO.sesion.state.creds && ESTADO.sesion.state.creds.registered;
           if (!ESTADO.codigoVinculacion && !yaRegistrado && TELEFONO_VINCULAR && ESTADO.intentosPairing < 3) {
             ESTADO.intentosPairing += 1;
-            try {
-              if (typeof sock.requestPairingCode === 'function') {
-                const codigo = await sock.requestPairingCode(TELEFONO_VINCULAR);
-                ESTADO.codigoVinculacion = String(codigo || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
-                console.log('[AGENTE] codigo de vinculacion generado');
-              }
-            } catch (e) { console.error('[AGENTE] pairing code:', e.message); }
+            // Mexico admite dos formatos: 52 + 10 digitos o 521 + 10 digitos.
+            // Si uno falla, se prueba el otro automaticamente.
+            const candidatos = [TELEFONO_VINCULAR];
+            if (TELEFONO_VINCULAR.indexOf('52') === 0 && TELEFONO_VINCULAR.length === 12) candidatos.push('521' + TELEFONO_VINCULAR.slice(2));
+            else if (TELEFONO_VINCULAR.indexOf('521') === 0 && TELEFONO_VINCULAR.length === 13) candidatos.push('52' + TELEFONO_VINCULAR.slice(3));
+            for (const tel of candidatos) {
+              try {
+                if (typeof sock.requestPairingCode === 'function') {
+                  const codigo = await sock.requestPairingCode(tel);
+                  ESTADO.codigoVinculacion = String(codigo || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
+                  if (ESTADO.codigoVinculacion) { console.log('[AGENTE] codigo de vinculacion generado para', tel); break; }
+                }
+              } catch (e) { console.error('[AGENTE] pairing code con', tel, ':', e.message); }
+            }
           }
           console.log('[AGENTE] QR listo, esperando escaneo');
         }
@@ -793,6 +813,30 @@ function armarHookHttp() {
   HOOK_HTTP_ARMADO = true;
   try {
     const http = require('http');
+
+    // 1) Red de seguridad para servidores que YA estan andando (aunque el
+    //    index.js haya hecho listen() antes de cargar el agente): se intercepta
+    //    el "emit" del servidor HTTP y las rutas /agente-* las atiende el agente.
+    const emitOriginal = http.Server.prototype.emit;
+    http.Server.prototype.emit = function (evento) {
+      if (evento === 'request' && arguments[1] && arguments[1].url &&
+          String(arguments[1].url).indexOf('/agente-') === 0) {
+        try {
+          crearAppAgente()(arguments[1], arguments[2]);
+        } catch (e) {
+          console.error('[AGENTE] error en ruta:', e.message);
+          try {
+            arguments[2].statusCode = 500;
+            arguments[2].setHeader('content-type', 'application/json');
+            arguments[2].end('{"error":"agente"}');
+          } catch (e2) {}
+        }
+        return true;
+      }
+      return emitOriginal.apply(this, arguments);
+    };
+
+    // 2) Red de seguridad para servidores creados despues de cargar el agente.
     const createServerOriginal = http.createServer;
     http.createServer = function () {
       const server = createServerOriginal.apply(this, arguments);
