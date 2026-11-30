@@ -1257,21 +1257,7 @@ app.post('/api/checkout', checkoutLimiter, async (req, res) => {
             });
         }
         
-        /* [VERSIONES-PRECIO 2026-11-20] precio de la VERSIÓN elegida (ej. 200 leds / 700 leds).
-           El precio SIEMPRE sale de Firestore, nunca del cliente (anti-manipulación). */
-        const versionPedida = typeof item.version === 'string' ? sanitize(item.version).trim().slice(0, 60) : '';
-        let precioReal = parseFloat(prod.precioFinal) || 0;
-        let nombreItem = prod.nombre;
-        if (versionPedida) {
-            const listaVp = Array.isArray(prod.variantesPrecio) ? prod.variantesPrecio : [];
-            const vOk = listaVp.find(v => v && typeof v.nombre === 'string' && v.nombre.trim().toLowerCase() === versionPedida.toLowerCase());
-            if (!vOk) {
-                return res.status(400).json({ success: false, error: `La versión "${versionPedida}" de "${prod.nombre}" ya no existe. Quita el producto del carrito y agrégalo de nuevo.` });
-            }
-            const precioVersion = parseFloat(vOk.precio) || 0;
-            if (precioVersion > 0) precioReal = precioVersion;
-            nombreItem = prod.nombre + ' — ' + versionPedida;
-        }
+        const precioReal = parseFloat(prod.precioFinal) || 0;
         
         if (precioReal <= 0) {
             return res.status(400).json({ 
@@ -1290,19 +1276,14 @@ app.post('/api/checkout', checkoutLimiter, async (req, res) => {
         
         validatedItems.push({
             id: item.id,
-            nombre: nombreItem,
-            version: versionPedida || null,
+            nombre: prod.nombre,
             cantidad: cantidad,
             precioReal: precioReal,
             costoEnvio: parseFloat(prod.costoEnvio) || 0,
             proveedor: prod.proveedor || 'Bonü',
             precioProveedor: parseFloat(prod.precioProveedor) || precioReal,
             /* SAGA 4: cashback promo publicado para este producto (7,8,10,12,15,18,20) si existe */
-            cashbackPromo: Math.min(CASHBACK_MAX_PRODUCTO, parseFloat(prod.cashbackPromo) || 0),
-            /* [BG-CHECKOUT 2026-11-18] TOPE BONÜGIFT: solo los productos con regalito 🎁 se pueden
-               pagar con saldo, y de cada uno solo su % publicado (pctBonuGift, default 20%). */
-            regalo: !!(prod.regalo),
-            pctBonuGift: Math.min(50, Math.max(5, parseInt(prod.pctBonuGift, 10) || 20))
+            cashbackPromo: Math.min(CASHBACK_MAX_PRODUCTO, parseFloat(prod.cashbackPromo) || 0)
         });
         
         subtotal += precioReal * cantidad;
@@ -1339,23 +1320,16 @@ app.post('/api/checkout', checkoutLimiter, async (req, res) => {
     let cashbackUsar = 0;
     let userCashbackBalance = 0;
     
-    /* [BG-CHECKOUT 2026-11-18] AQUÍ SE APLICA EL DESCUENTO DEL BONÜGIFT AL PAGAR:
-       el cliente elige cuánto saldo (Free Cash) usar con el slider del checkout y el servidor
-       lo valida y lo resta del total antes de cobrar con la pasarela (BonuPay/Stripe/PayPal/MP).
-       Tope BonüGift (server-side): solo productos con 🎁, máximo su % publicado por producto. */
-    const topeBonuGift = Math.round(validatedItems.reduce(
-        (s, i) => s + (i.regalo ? i.precioReal * i.cantidad * (i.pctBonuGift / 100) : 0), 0) * 100) / 100;
     if (userId && cashbackToUse > 0) {
         const userDoc = await firestore.collection('clientes').doc(userId).get();
         if (userDoc.exists) {
             userCashbackBalance = userDoc.data().cashbackBalance || 0;
             const maxPermitido = (subtotal - descuento) * 0.5;
-            cashbackUsar = Math.round(Math.min(
-                parseFloat(cashbackToUse) || 0,
-                userCashbackBalance,
-                maxPermitido,
-                topeBonuGift
-            ) * 100) / 100;
+            cashbackUsar = Math.min(
+                parseFloat(cashbackToUse) || 0, 
+                userCashbackBalance, 
+                maxPermitido
+            );
         }
     }
     
@@ -1383,7 +1357,6 @@ app.post('/api/checkout', checkoutLimiter, async (req, res) => {
         cuponAplicado,
         cashbackUsar,
         userCashbackBalance,
-        topeBonuGift,
         envio,
         iva,
         total,
@@ -1406,9 +1379,6 @@ app.post('/api/checkout', checkoutLimiter, async (req, res) => {
         success: true, 
         token, 
         total,
-        descuentoAplicado: Math.round(descuento * 100) / 100,
-        cashbackAplicado: cashbackUsar,
-        topeBonuGift: topeBonuGift,
         expiresAt: payload.exp
     });
 });
@@ -1714,7 +1684,7 @@ app.get('/health', (req, res) => res.json({
 /* ========== [CORREO BONUGIFT 2026-11-09] Envío del correo del código ========== */
 const BONUGIFT_IMG_CORREO = 'https://i.ibb.co/wZXNvvXy/bonugift-1000-correo.jpg';
 const BONUGIFT_SITIO = 'https://xn--bon-joa.com';
-const BONUGIFT_PROMO_FIN = '15 de febrero de 2027';
+const BONUGIFT_PROMO_FIN = '15 de diciembre de 2026';
 
 function correoBonuGiftHTMLServer(email, codigo, montoTxt, nombre) {
     const saludo = nombre ? 'Hola ' + sanitize(nombre) + ' \uD83D\uDC4B' : '\u00A1Hola! \uD83D\uDC4B';
@@ -1725,13 +1695,13 @@ function correoBonuGiftHTMLServer(email, codigo, montoTxt, nombre) {
     <tr><td style="padding:16px 24px 4px 24px;text-align:center;"><img src="${BONUGIFT_IMG_CORREO}" alt="Bon&uuml;Gift ${montoTxt}" width="560" style="width:100%;max-width:560px;height:auto;border-radius:14px;border:2px solid #facc15;display:block;"></td></tr>
     <tr><td style="padding:14px 24px 4px 24px;text-align:center;"><p style="margin:0;color:#374151;font-size:14px;font-weight:700;">TU C&Oacute;DIGO DE ACTIVACI&Oacute;N — FREE CASH ${montoTxt}</p>
       <div style="margin:10px auto 0 auto;border:3px dashed #facc15;background:#fefce8;border-radius:14px;padding:12px 26px;display:inline-block;"><span style="color:#111827;font-size:26px;font-weight:800;letter-spacing:3px;">${sanitize(codigo)}</span></div>
-      <p style="margin:10px 0 0 0;color:#6b7280;font-size:12px;">Tu Bon&uuml;Gift ya llega <b>activada</b>: tu saldo se ve al iniciar sesi&oacute;n. Si no aparece, escr&iacute;belo tal cual en bon&uuml;.com (caja dorada debajo del buscador)</p></td></tr>
+      <p style="margin:10px 0 0 0;color:#6b7280;font-size:12px;">Escr&iacute;belo tal cual en bon&uuml;.com (caja dorada debajo del buscador)</p></td></tr>
     <tr><td style="padding:14px 28px;"><p style="margin:0;color:#111827;font-size:14px;font-weight:700;text-align:center;line-height:1.6;">BON&Uuml; TE ADELANTA TU AGUINALDO PARA QUE PAGUES PARTE DE TUS REGALOS NAVIDE&Ntilde;OS PARA TU FAMILIA, AMIGOS O CONOCIDOS.</p>
       <p style="margin:8px 0 0 0;color:#a16207;font-size:15px;font-weight:800;text-align:center;">&iexcl;DISFRUTA TU BON&Uuml;GIFT Y TU FREE CASH EN BON&Uuml;.COM!</p></td></tr>
     <tr><td style="padding:6px 24px 16px 24px;text-align:center;"><a href="${BONUGIFT_SITIO}" style="display:inline-block;background:#facc15;color:#111827;font-size:15px;font-weight:800;padding:13px 30px;border-radius:999px;text-decoration:none;">&#128722; ACTIVAR Y COMPRAR EN BON&Uuml;.COM</a></td></tr>
     <tr><td style="padding:0 28px 18px 28px;"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f9fafb;border-radius:12px;"><tr><td style="padding:14px 16px;">
       <p style="margin:0 0 6px 0;color:#111827;font-size:13px;font-weight:800;">&iquest;C&oacute;mo uso mi Bon&uuml;Gift? (3 pasos)</p>
-      <p style="margin:0;color:#4b5563;font-size:12.5px;line-height:1.7;">1&#65039;&#8419; Entra a bon&uuml;.com con tu correo (inicia sesi&oacute;n o reg&iacute;strate): tu Bon&uuml;Gift ya viene <b>activada</b> y tu Free Cash ya est&aacute; en tu saldo. Si no lo ves, pega tu c&oacute;digo en la <b>caja dorada</b> debajo del buscador.<br>2&#65039;&#8419; Elige productos con el <b>&iacute;cono del regalo dorado &#127873;</b> y agr&eacute;alos a tu carrito.<br>3&#65039;&#8419; En el checkout paga <b>10/15/20/25%</b> con tu saldo Bon&uuml;Gift y el resto con tu tarjeta. &iexcl;Y ganas 5% de cashback en tu compra!</p>
+      <p style="margin:0;color:#4b5563;font-size:12.5px;line-height:1.7;">1&#65039;&#8419; Reg&iacute;strate en bon&uuml;.com y activa tu c&oacute;digo en la <b>caja dorada</b> debajo del buscador: tu Free Cash se suma a tu saldo al instante.<br>2&#65039;&#8419; Elige productos con el <b>&iacute;cono del regalo dorado &#127873;</b> y agr&eacute;alos a tu carrito.<br>3&#65039;&#8419; En el checkout paga <b>10/15/20/25%</b> con tu saldo Bon&uuml;Gift y el resto con tu tarjeta. &iexcl;Y ganas 5% de cashback en tu compra!</p>
     </td></tr></table></td></tr>
     <tr><td style="padding:0 28px 22px 28px;"><p style="margin:0;color:#6b7280;font-size:11px;line-height:1.7;text-align:center;background:#f3f4f6;border-radius:10px;padding:10px 12px;">T&eacute;rminos: tu c&oacute;digo es <b>v&aacute;lido solo 1 vez</b>, <b>no es transferible</b> ni acumulable con otras promociones u ofertas. Aplica &uacute;nicamente en productos marcados con el <b>&iacute;cono del regalo dorado &#127873;</b>. Vigencia: <b>15 d&iacute;as naturales a partir de la activaci&oacute;n</b> de tu c&oacute;digo. Promoci&oacute;n vigente hasta el <b>${BONUGIFT_PROMO_FIN}</b>. Cashback y saldo Bon&uuml;Gift aplican seg&uacute;n la pol&iacute;tica de bon&uuml;.com.</p></td></tr>
     <tr><td style="background:#0a0a0a;padding:14px 24px;text-align:center;"><p style="margin:0;color:#facc15;font-size:12px;font-weight:700;">bon&uuml; te adelanta tu aguinaldo &#127876;</p><p style="margin:4px 0 0 0;color:#9ca3af;font-size:11px;">bon&uuml;.com · Puerto Vallarta, Jal. · Env&iacute;os a todo M&eacute;xico</p></td></tr>
@@ -1878,25 +1848,32 @@ app.post('/api/bonugift-claim', claimGiftLimiter, async (req, res) => {
         const email = String(b.email || '').trim().toLowerCase();
         const nombre = String(b.nombre || '').trim().substring(0, 60);
         const uid = String(b.uid || '').trim().substring(0, 64);
-        /* [REGISTRO-DATOS 2026-11-18] Sin dinámicas: TODO registro recibe su BonüGift.
-           'registro' es la etiqueta por defecto; facebook/whatsapp/tiktok siguen aceptándose por compatibilidad. */
-        const telefono = String(b.telefono || '').trim().substring(0, 25);
-        const direccion = String(b.direccion || '').trim().substring(0, 140);
-        const dinamicaRaw = String(b.dinamica || '').trim().toLowerCase();
-        const dinamica = ['facebook', 'whatsapp', 'tiktok', 'registro'].includes(dinamicaRaw) ? dinamicaRaw : 'registro';
+        const dinamica = String(b.dinamica || '').trim().toLowerCase();
         if (!isValidEmail(email)) return res.status(400).json({ success: false, error: 'Correo inválido' });
-
-        /* [REGISTRO-DATOS 2026-11-18] INTERRUPTOR DEL CORREO: apagado por defecto — los códigos se entregan
-           en pantalla y quedan PENDIENTES para el reenvío masivo. Cuando quieras mandar las promociones
-           por correo, agrega BONUGIFT_ENVIAR_CORREO=on en Render → Environment (no hay que cambiar código). */
-        const enviarCorreoRegistro = !['0', 'false', 'off', 'no', 'apagado'].includes(String(process.env.BONUGIFT_ENVIAR_CORREO || 'off').trim().toLowerCase());
+        if (!['facebook', 'tiktok', 'whatsapp'].includes(dinamica)) return res.status(400).json({ success: false, error: 'Dinámica inválida (usa facebook, tiktok o whatsapp)' });
 
         /* 1) Un solo código por correo */
         const claimRef = firestore.collection('bonugift_claims').doc(email.replace(/[^a-z0-9@._-]/g, '_'));
         const claimDoc = await claimRef.get();
         if (claimDoc.exists) {
             return res.status(200).json({ success: false, yaReclamado: true,
-                error: 'Ese correo ya reclamó su BonüGift. Revisa tu bandeja (y spam) o escríbenos por WhatsApp.' });
+                error: 'Ese correo ya reclamó su BonüGift. Tu código está en tu perfil o escríbenos por WhatsApp y te lo damos al instante.' });
+        }
+
+        /* [DINAMICA v2 2026-11-17] 1b) Nombres y apellidos NO se repiten: una persona = UNA sola BonüGift.
+           nombreNorm quita acentos y espacios extra para que "María López" y "maria lopez" cuenten igual. */
+        const nombreNorm = String(b.nombre || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9 ]/g, ' ').replace(/\s+/g, ' ').trim();
+        if (nombreNorm && nombreNorm.length >= 5) {
+            try {
+                const dupClaims = await firestore.collection('bonugift_claims').where('nombreNorm', '==', nombreNorm).limit(1).get();
+                let hayDup = !dupClaims.empty;
+                if (!hayDup) {
+                    const dupCli = await firestore.collection('clientes').where('nombreNorm', '==', nombreNorm).limit(5).get();
+                    dupCli.forEach(d => { const pbd = (d.data() || {}).promoBonuGift || {}; if (pbd.codigo) hayDup = true; });
+                }
+                if (hayDup) return res.status(200).json({ success: false, duplicado: true,
+                    error: 'Ya existe una cuenta con este nombre y apellido que ya recibió su BonüGift. Cada persona recibe UNA sola tarjeta: entra con tu cuenta anterior (el código está en tu perfil) o escríbenos por WhatsApp.' });
+            } catch (e) { console.warn('No se pudo verificar nombre duplicado:', e.message); }
         }
 
         /* 2) Códigos limitados */
@@ -1923,68 +1900,33 @@ app.post('/api/bonugift-claim', claimGiftLimiter, async (req, res) => {
         /* [FIX-ENVIO 2026-11-17] ORDEN CORRECTO: guardar PRIMERO el código y el claim, responder AL INSTANTE
            y enviar el correo en segundo plano con reintentos. Antes se enviaba el correo primero: si el SMTP
            fallaba, el cliente se quedaba sin código, sin registro y sin tarjeta — nunca llegaba nada.
-           Ahora el código EXISTE SIEMPRE, se muestra en pantalla y el correo sale por separado.
-           [AUTO-ACTIVA 2026-11-18] Si el registro trae su cuenta (uid), el código queda ACTIVADO EN EL
-           SERVIDOR y el saldo $1,000 se acredita AL MOMENTO: el cliente no depende de pegar el código
-           ni de su conexión (antes la activación era una transacción en su navegador y algunos fallaban). */
+           Ahora el código EXISTE SIEMPRE, se muestra en pantalla y el correo sale por separado. */
         const montoTxt = formatCurrency(1000);
-        const ahoraISO = new Date().toISOString();
-        const autoActiva = !!uid;
         await firestore.collection('bonugift').doc(codigo).set({
-            codigo: codigo, monto: 1000, estado: autoActiva ? 'activado' : 'disponible', lote: 'PROMO-NAVIDAD2026',
-            creadoEn: ahoraISO, activadoPor: autoActiva ? uid : null,
-            activadoEmail: autoActiva ? email : null, activadoEn: autoActiva ? ahoraISO : null,
-            autoActivada: autoActiva ? true : null, dinamica: dinamica, reclamadoEmail: email
+            codigo: codigo, monto: 1000, estado: 'disponible', lote: 'PROMO-NAVIDAD2026',
+            creadoEn: new Date().toISOString(), activadoPor: null,
+            activadoEmail: null, activadoEn: null, dinamica: dinamica, reclamadoEmail: email
         });
         await claimRef.set({
-            email: email, nombre: nombre, uid: uid || null, dinamica: dinamica,
-            telefono: telefono || null, direccion: direccion || null,
-            codigo: codigo, monto: 1000, fecha: ahoraISO,
-            autoActivada: autoActiva ? true : null, saldoAcreditado: autoActiva ? 1000 : null,
-            envioPendiente: !(enviarCorreoRegistro && emailConfigurado && emailTransporter)
+            email: email, nombre: nombre, nombreNorm: nombreNorm, uid: uid || null, dinamica: dinamica,
+            codigo: codigo, monto: 1000, fecha: new Date().toISOString(),
+            envioPendiente: false
         });
-        if (autoActiva) {
-            try {
-                await firestore.collection('clientes').doc(uid).set({
-                    cashbackBalance: admin.firestore.FieldValue.increment(1000),
-                    promoBonuGift: { codigo: codigo, codigoEnviadoEn: ahoraISO }
-                }, { merge: true });
-            } catch (e) {
-                /* Si no se pudo acreditar el saldo, el código vuelve a 'disponible' para que el
-                   reenvío masivo (👥) lo active después y NADIE se quede sin su saldo. */
-                console.warn('No se pudo acreditar saldo a ' + email + ' (código vuelve a disponible):', e.message);
-                await firestore.collection('bonugift').doc(codigo).set({ estado: 'disponible', activadoPor: null, activadoEmail: null, activadoEn: null, autoActivada: null }, { merge: true }).catch(() => {});
-                await claimRef.set({ autoActivada: false, saldoAcreditado: null, envioPendiente: true }, { merge: true }).catch(() => {});
-            }
-        }
-        console.log(`🎁 BonüGift auto ${codigo} → ${email} (origen: ${dinamica}${telefono ? ', tel: ' + telefono : ''}${autoActiva ? ', ACTIVADA automática + saldo acreditado' : ''})`);
+        console.log(`🎁 BonüGift auto ${codigo} → ${email} (dinámica: ${dinamica})`);
 
-        /* [REGISTRO-DATOS 2026-11-18] Aviso a Alberto con la base de publicidad (WhatsApp CallMeBot siempre activo) */
-        const avisoWhats = () => waEnviarCallMeBot('🎁 BONÜGIFT ASIGNADA — NUEVO REGISTRO EN BONÜ.COM\n\n🎯 Origen: ' + (dinamica === 'registro' ? 'Registro directo (sin dinámica)' : dinamica === 'facebook' ? '📘 Facebook' : dinamica === 'tiktok' ? '🎵 TikTok' : '💬 Canal de WhatsApp') + '\n👤 ' + waSanitizar(nombre || 'Cliente', 60) + '\n📧 ' + waSanitizar(email, 60) + (telefono ? '\n📱 ' + waSanitizar(telefono, 25) : '') + (direccion ? '\n🏠 ' + waSanitizar(direccion, 140) : '') + '\n💳 Código: ' + codigo + '\n💵 Monto: ' + montoTxt + (autoActiva ? '\n✅ ACTIVADA automática: saldo $1,000 ya acreditado en su cuenta' : '\n⏳ Sin cuenta vinculada: se activa al pegar el código') + (enviarCorreoRegistro ? '' : '\n⏳ Correo: pendiente (envío apagado, se manda con el reenvío masivo)') + '\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' })).catch(() => {});
+        const avisoWhats = () => waEnviarCallMeBot('🎁 BONÜGIFT AUTOMÁTICA — DINÁMICA NAVIDAD\n\n🎯 Dinámica: ' + (dinamica === 'facebook' ? '📘 Facebook (seguir + like)' : (dinamica === 'tiktok' ? '🎵 TikTok (seguir + like)' : '💬 Canal de WhatsApp')) + '\n👤 ' + waSanitizar(nombre || 'Cliente', 60) + '\n📧 ' + waSanitizar(email, 60) + '\n💳 Código: ' + codigo + '\n💵 Monto: ' + montoTxt + '\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' })).catch(() => {});
 
-        if (enviarCorreoRegistro && emailConfigurado && emailTransporter) {
-            /* Segundo plano: no frena el registro ni depende de que el SMTP responda rápido */
-            (async () => {
-                const r = await enviarEmailBonuGiftReintentos(email, codigo, montoTxt, nombre);
-                if (r.ok) {
-                    await claimRef.set({ envioPendiente: false }, { merge: true }).catch(() => {});
-                    avisoWhats();
-                    try {
-                        await firestore.collection('auditoria').add({
-                            fecha: new Date().toISOString(), admin: 'Auto (dinámica navideña)',
-                            accion: 'BonüGift automática 🎁', detalle: dinamicaTxt(dinamica) + ' · ' + email + ' · código ' + codigo, ip: 'backend'
-                        });
-                    } catch (e) { console.warn('No se pudo registrar en auditoría:', e.message); }
-                } else {
-                    console.error('📧 BonüGift ' + codigo + ' queda PENDIENTE de envío a ' + email + ': ' + r.error);
-                }
-            })().catch(() => {});
-            res.json({ success: true, codigo: codigo, emailEnProceso: true, autoActivada: autoActiva });
-        } else {
-            /* [REGISTRO-DATOS 2026-11-18] Correos pausados: aviso inmediato a Alberto + código pendiente para el envío futuro */
-            avisoWhats();
-            res.json({ success: true, codigo: codigo, emailEnProceso: false, correoPendiente: true, autoActivada: autoActiva, aviso: 'Código entregado en pantalla y guardado; el correo se enviará con las promociones futuras.' });
-        }
+        /* [DINAMICA v2 2026-11-17] El correo del cliente SOLO sirve para verificar que sea real.
+           La tarjeta se entrega EN PANTALLA (el frontend abre la ventana con la clave al instante),
+           queda guardada en bonugift + bonugift_claims y es activable en la caja dorada. */
+        avisoWhats();
+        try {
+            await firestore.collection('auditoria').add({
+                fecha: new Date().toISOString(), admin: 'Auto (dinámica navideña)',
+                accion: 'BonüGift automática 🎁', detalle: dinamicaTxt(dinamica) + ' · ' + email + ' · código ' + codigo, ip: 'backend'
+            });
+        } catch (e) { console.warn('No se pudo registrar en auditoría:', e.message); }
+        res.json({ success: true, codigo: codigo, entregadoEnPantalla: true });
     } catch (error) {
         console.error('❌ Error bonugift-claim:', error.message);
         res.status(500).json({ success: false, error: error.message });
@@ -1992,10 +1934,10 @@ app.post('/api/bonugift-claim', claimGiftLimiter, async (req, res) => {
 });
 function dinamicaTxt(d){ return d === 'facebook' ? '📘 Facebook' : (d === 'tiktok' ? '🎵 TikTok' : (d === 'whatsapp' ? '💬 WhatsApp' : String(d || '—'))); }
 
-/* ========== [FIX-ENVIO 2026-11-17 + ATORADOS 2026-11-18] REENVÍO MASIVO ==========
-   Busca: (a) reclamos con envioPendiente:true (reusa SU código ya creado), (b) clientes SIN código.
-   Si el correo está apagado (EMAIL_PASS) NO se bloquea: crea/reusa los códigos igual y los deja
-   listos para mandarse por WhatsApp desde el panel → 🆘 Atorados. Tanda máxima de 40 por clic. */
+/* ========== [FIX-ENVIO 2026-11-17] REENVÍO MASIVO — los que ya se registraron y NO recibieron su BonüGift ==========
+   Busca: (a) reclamos con envioPendiente:true, (b) clientes con dinámica declarada y SIN código.
+   Les crea el código BG-XXXX-XXXX, lo guarda, lo asigna al cliente y envía el correo con reintentos.
+   Tanda máxima de 40 por clic (Alberto vuelve a dar clic si quedan más). */
 app.post('/api/bonugift-reenviar-pendientes', giftEmailLimiter, verificarAdmin, async (req, res) => {
     try {
         if (!firestore) return res.status(500).json({ success: false, error: 'Base de datos no disponible en el servidor' });
@@ -2003,32 +1945,7 @@ app.post('/api/bonugift-reenviar-pendientes', giftEmailLimiter, verificarAdmin, 
         const pendientes = [];
 
         const claimsSnap = await firestore.collection('bonugift_claims').where('envioPendiente', '==', true).limit(TOPE).get();
-        /* [ATORADOS 2026-11-18] REUTILIZA el código que ya se creó en el registro (no genera duplicados)
-           y SALTA a quienes ya activaron su BonüGift (ellos ya tienen su saldo; no se les reenvía nada). */
-        for (const d of claimsSnap.docs) {
-            const x = d.data();
-            if (x.codigo) {
-                try {
-                    const bgDoc = await firestore.collection('bonugift').doc(x.codigo).get();
-                    if (bgDoc.exists && bgDoc.data().estado === 'activado') {
-                        await d.ref.set({ envioPendiente: false, resueltoEn: new Date().toISOString() }, { merge: true }).catch(() => {});
-                        continue;
-                    }
-                } catch (e) { console.warn('No se pudo leer bonugift ' + x.codigo + ' (sigo):', e.message); }
-            }
-            pendientes.push({ email: x.email, nombre: x.nombre || '', uid: x.uid || '', telefono: x.telefono || null, direccion: x.direccion || null, codigo: x.codigo || null, dinamica: ['facebook','whatsapp','tiktok','registro'].includes(x.dinamica) ? x.dinamica : 'registro' });
-        }
-
-        /* [TODOS-SIN-CODIGO 2026-11-17] modo TODOS: con {todos:true} en el body se incluye a
-           TODO cliente registrado sin código, aunque nunca haya declarado dinámica (se registra
-           con dinamica 'registro'). Protección anti-doble-envío: si un correo ya tiene un
-           reclamo con código ENTREGADO (envioPendiente:false), no se le manda otro. */
-        const modoTodos = !!(req.body && req.body.todos);
-        const conCodigoEntregado = new Set();
-        try {
-            const claimsCod = await firestore.collection('bonugift_claims').get();
-            claimsCod.forEach(d => { const x = d.data(); if (x.codigo && x.envioPendiente === false && x.email) conCodigoEntregado.add(String(x.email).toLowerCase()); });
-        } catch (e) { console.warn('No se pudo leer bonugift_claims para anti-duplicados (sigo):', e.message); }
+        claimsSnap.forEach(d => { const x = d.data(); pendientes.push({ email: x.email, nombre: x.nombre || '', uid: x.uid || '', dinamica: ['facebook','tiktok','whatsapp'].includes(x.dinamica) ? x.dinamica : 'facebook' }); });
 
         if (pendientes.length < TOPE) {
             const cliSnap = await firestore.collection('clientes').limit(500).get();
@@ -2037,576 +1954,101 @@ app.post('/api/bonugift-reenviar-pendientes', giftEmailLimiter, verificarAdmin, 
                 const c = d.data();
                 const pb = c.promoBonuGift || {};
                 const declara = pb.dinamica || (pb.fb ? 'facebook' : '') || (pb.tiktok ? 'tiktok' : '') || (pb.whatsapp ? 'whatsapp' : '');
-                const aplica = modoTodos ? (!pb.codigo && c.email) : (declara && !pb.codigo && c.email);
-                if (aplica && !yaEnLista.has(String(c.email).toLowerCase()) && !conCodigoEntregado.has(String(c.email).toLowerCase())) {
-                    pendientes.push({ email: c.email, nombre: c.nombre || '', uid: d.id, telefono: c.telefono || null, direccion: typeof c.direccion === 'string' ? String(c.direccion).substring(0, 140) : null, codigo: null, dinamica: ['facebook','whatsapp','tiktok','registro'].includes(declara) ? declara : 'registro' });
+                if (declara && !pb.codigo && c.email && !yaEnLista.has(String(c.email).toLowerCase())) {
+                    pendientes.push({ email: c.email, nombre: c.nombre || '', uid: d.id, dinamica: ['facebook','tiktok','whatsapp'].includes(declara) ? declara : 'facebook' });
                 }
             });
         }
 
         const total = pendientes.length;
-        if (!total) return res.json({ success: true, modoTodos: modoTodos, procesados: 0, enviados: 0, fallidos: 0, restantes: 0, autoActivadas: 0, mensaje: modoTodos ? 'No hay ningún cliente sin código: todos ya tienen su BonüGift asignada.' : 'No hay nadie pendiente: todos los que se registraron ya tienen su BonüGift ACTIVADA con su saldo.' });
-        /* [ATORADOS 2026-11-18] El correo YA NO es requisito: aunque Gmail esté sin configurar (EMAIL_PASS),
-           los códigos se crean/reusan igual y quedan GUARDADOS para mandarse por WhatsApp desde
-           el panel → 🆘 Atorados. Solo si el correo está disponible se intenta el envío por email. */
-        const correoDisponible = !!(emailConfigurado && emailTransporter);
+        if (!total) return res.json({ success: true, procesados: 0, enviados: 0, fallidos: 0, restantes: 0, mensaje: 'No hay registros pendientes: todos los que se registraron ya tienen su BonüGift.' });
+        if (!emailConfigurado || !emailTransporter) return res.status(500).json({ success: false, error: 'Email no configurado en el servidor (EMAIL_USER/EMAIL_PASS). Agrégalas en Render → Environment y vuelve a dar clic.', pendientesDetectados: total });
 
-        let enviados = 0, fallidos = 0, preparados = 0, autoActivadas = 0;
+        let enviados = 0, fallidos = 0;
         const detalles = [];
         for (const p of pendientes.slice(0, TOPE)) {
             try {
-                /* Reusa el código del registro; solo genera uno nuevo si no tenía */
-                let codigo = p.codigo || null;
-                if (!codigo) {
-                    for (let i = 0; i < 12; i++) {
-                        const c = bonuGiftCodigoNavidad();
-                        const ex = await firestore.collection('bonugift').doc(c).get();
-                        if (!ex.exists) { codigo = c; break; }
-                    }
+                let codigo = null;
+                for (let i = 0; i < 12; i++) {
+                    const c = bonuGiftCodigoNavidad();
+                    const ex = await firestore.collection('bonugift').doc(c).get();
+                    if (!ex.exists) { codigo = c; break; }
                 }
                 if (!codigo) { fallidos++; detalles.push({ email: p.email, error: 'no se pudo generar el código' }); continue; }
                 const montoTxt = formatCurrency(1000);
-                /* [AUTO-ACTIVA 2026-11-18] Si sabemos su cuenta (uid) y el código NO está activado,
-                   queda ACTIVADO EN EL SERVIDOR y su saldo $1,000 se acredita AL MOMENTO: el cliente
-                   ya puede comprar sin pegar nada. Si ya estaba activado, no se acredita dos veces. */
-                let yaActivado = false;
-                try {
-                    const bgAhora = await firestore.collection('bonugift').doc(codigo).get();
-                    yaActivado = bgAhora.exists && bgAhora.data().estado === 'activado';
-                } catch (e) { console.warn('No se pudo releer bonugift ' + codigo + ' (sigo):', e.message); }
-                const autoActiva = !!p.uid && !yaActivado;
                 await firestore.collection('bonugift').doc(codigo).set({
-                    codigo: codigo, monto: 1000, estado: autoActiva ? 'activado' : 'disponible', lote: 'PROMO-NAVIDAD2026',
-                    creadoEn: new Date().toISOString(),
-                    activadoPor: autoActiva ? (p.uid || null) : null, activadoEmail: autoActiva ? (p.email || null) : null, activadoEn: autoActiva ? new Date().toISOString() : null,
-                    autoActivada: autoActiva ? true : null,
+                    codigo: codigo, monto: 1000, estado: 'disponible', lote: 'PROMO-NAVIDAD2026',
+                    creadoEn: new Date().toISOString(), activadoPor: null, activadoEmail: null, activadoEn: null,
                     dinamica: p.dinamica, reclamadoEmail: p.email, reenviadoPor: (req.user && req.user.email) || 'admin'
-                }, { merge: true });
+                });
                 const cRef = firestore.collection('bonugift_claims').doc(String(p.email).replace(/[^a-z0-9@._-]/g, '_'));
-                const claimData = {
+                await cRef.set({
                     email: p.email, nombre: p.nombre, uid: p.uid || null, dinamica: p.dinamica,
-                    telefono: p.telefono || null, direccion: p.direccion || null,
-                    codigo: codigo, monto: 1000,
-                    autoActivada: autoActiva ? true : null, saldoAcreditado: autoActiva ? 1000 : null,
-                    envioPendiente: yaActivado ? false : true,
+                    codigo: codigo, monto: 1000, fecha: new Date().toISOString(), envioPendiente: true,
                     reenviadoEn: new Date().toISOString()
-                };
-                if (!p.codigo) claimData.fecha = new Date().toISOString();
-                await cRef.set(claimData, { merge: true });
-                if (autoActiva) {
-                    try {
-                        await firestore.collection('clientes').doc(p.uid).set({
-                            cashbackBalance: admin.firestore.FieldValue.increment(1000),
-                            promoBonuGift: { codigo: codigo, codigoEnviadoEn: new Date().toISOString() }
-                        }, { merge: true });
-                        autoActivadas++;
-                    } catch (e) {
-                        /* Si el crédito del saldo falla, el código vuelve a 'disponible' para no perder a nadie */
-                        console.warn('No se pudo acreditar saldo a ' + p.email + ' (código vuelve a disponible):', e.message);
-                        await firestore.collection('bonugift').doc(codigo).set({ estado: 'disponible', activadoPor: null, activadoEmail: null, activadoEn: null, autoActivada: null }, { merge: true }).catch(() => {});
-                        await cRef.set({ autoActivada: false, saldoAcreditado: null, envioPendiente: true }, { merge: true }).catch(() => {});
-                        fallidos++; detalles.push({ email: p.email, codigo: codigo, error: 'no se pudo acreditar el saldo: ' + e.message });
-                        continue;
-                    }
-                }
+                }, { merge: true });
                 if (p.uid) {
                     await firestore.collection('clientes').doc(p.uid).set({ promoBonuGift: { codigo: codigo, codigoEnviadoEn: new Date().toISOString() } }, { merge: true }).catch(() => {});
                 }
-                if (correoDisponible) {
-                    const r = await enviarEmailBonuGiftReintentos(p.email, codigo, montoTxt, (p.nombre || '').split(' ')[0]);
-                    if (r.ok) { enviados++; await cRef.set({ envioPendiente: false }, { merge: true }).catch(() => {}); }
-                    else { fallidos++; detalles.push({ email: p.email, codigo: codigo, error: r.error }); }
-                } else if (autoActiva) {
-                    /* Activada automática: no hace falta que Alberto mande nada — su saldo ya quedó */
-                    detalles.push({ email: p.email, codigo: codigo, ok: true, detalle: 'Activada automática: saldo $1,000 ya acreditado en su cuenta' });
-                } else {
-                    preparados++;
-                    detalles.push({ email: p.email, codigo: codigo, error: 'Correo apagado (EMAIL_PASS) — mándalo por WhatsApp desde 🆘 Atorados' });
-                }
+                const r = await enviarEmailBonuGiftReintentos(p.email, codigo, montoTxt, (p.nombre || '').split(' ')[0]);
+                if (r.ok) { enviados++; await cRef.set({ envioPendiente: false }, { merge: true }).catch(() => {}); }
+                else { fallidos++; detalles.push({ email: p.email, codigo: codigo, error: r.error }); }
             } catch (e) { fallidos++; detalles.push({ email: p.email, error: e.message }); }
         }
-        waEnviarCallMeBot((modoTodos ? '👥 BONÜGIFT — ENVÍO A TODOS SIN CÓDIGO' : '📤 REENVÍO BONÜGIFT A PENDIENTES') + '\n✅ Correos enviados: ' + enviados + '\n⚡ Activadas automáticas (saldo acreditado): ' + autoActivadas + (preparados ? '\n🆘 Listos para WhatsApp: ' + preparados : '') + '\n⚠️ Fallidas: ' + fallidos + (correoDisponible ? '' : '\n📴 Correo apagado: códigos guardados, mándalos con 🆘 Atorados') + '\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' })).catch(() => {});
-        res.json({ success: true, modoTodos: modoTodos, procesados: Math.min(total, TOPE), enviados: enviados, fallidos: fallidos, preparados: preparados, autoActivadas: autoActivadas, correoApagado: !correoDisponible, restantes: Math.max(0, total - Math.min(total, TOPE)), detalles: detalles });
+        waEnviarCallMeBot('📤 REENVÍO BONÜGIFT A PENDIENTES\n✅ Enviadas: ' + enviados + '\n⚠️ Fallidas: ' + fallidos + '\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' })).catch(() => {});
+        res.json({ success: true, procesados: Math.min(total, TOPE), enviados: enviados, fallidos: fallidos, restantes: Math.max(0, total - Math.min(total, TOPE)), detalles: detalles });
     } catch (error) {
         console.error('❌ Error reenviar-pendientes:', error.message);
         res.status(500).json({ success: false, error: error.message });
     }
 });
 
-/* ========== [PANEL-SERVIDOR 2026-11-18] DATOS DEL PANEL BONÜGIFT LEÍDOS POR EL SERVIDOR ==========
-   Las reglas de seguridad de Firestore bloquean las lecturas directas del navegador
-   ("Missing or insufficient permissions") al abrir 🆘 Atorados o la tabla de participantes.
-   El servidor usa la SDK de Admin, que NO depende de esas reglas: el panel pide estos
-   datos con el token de admin y muestra la lista igual que siempre. */
-app.get('/api/bonugift-panel-promo', verificarAdmin, async (req, res) => {
+/* ========== [CODIGOS PERMANENTES 2026-11-17] Lista completa de códigos BonüGift ==========
+   Los códigos NUNCA se borran de la base de datos (no existe ninguna función que los elimine:
+   los borrados del sistema solo aplican a pedidos, productos y cupones).
+   Este endpoint los devuelve TODOS (unidos con bonugift_claims) para que Alberto pueda
+   verlos, copiarlos y descargarlos desde el Panel → Promoción → "Ver todos los códigos",
+   SIN depender del chat ni de los correos. */
+app.get('/api/admin/bonugift-codigos', verificarAdmin, async (req, res) => {
     try {
         if (!firestore) return res.status(500).json({ success: false, error: 'Base de datos no disponible en el servidor' });
-        const [cliSnap, bgSnap] = await Promise.all([
-            firestore.collection('clientes').limit(800).get(),
-            firestore.collection('bonugift').limit(500).get()
-        ]);
-        const clientes = [];
-        cliSnap.forEach(d => clientes.push(Object.assign({ uid: d.id }, d.data())));
+        const snap = await firestore.collection('bonugift').limit(2000).get();
+        const claimPorEmail = {};
+        try {
+            const claimsSnap = await firestore.collection('bonugift_claims').limit(2000).get();
+            claimsSnap.forEach(d => { const c = d.data(); if (c && c.email) claimPorEmail[String(c.email).toLowerCase()] = c; });
+        } catch (e) { console.warn('bonugift-codigos: no se pudieron leer claims (sigo con bonugift):', e.message); }
         const codigos = [];
-        bgSnap.forEach(d => codigos.push(Object.assign({ id: d.id }, d.data())));
-        res.json({ success: true, clientes: clientes, codigos: codigos });
-    } catch (e) {
-        console.error('❌ Error bonugift-panel-promo:', e.message);
-        res.status(500).json({ success: false, error: e.message });
-    }
-});
-
-app.get('/api/bonugift-atorados', verificarAdmin, async (req, res) => {
-    try {
-        if (!firestore) return res.status(500).json({ success: false, error: 'Base de datos no disponible en el servidor' });
-        const [claimsSnap, cliSnap, bgSnap] = await Promise.all([
-            firestore.collection('bonugift_claims').get(),
-            firestore.collection('clientes').limit(800).get(),
-            firestore.collection('bonugift').limit(1000).get()
-        ]);
-        const estadoCod = {};
-        bgSnap.forEach(d => { estadoCod[d.id] = (d.data() || {}).estado || ''; });
-        const reclamoEmails = new Set();
-        const lista = [];
-        claimsSnap.forEach(d => {
-            const x = d.data() || {};
-            if (x.email) reclamoEmails.add(String(x.email).toLowerCase());
-            const cod = x.codigo || '';
-            /* ya activó su regalo: no está atorado, no se lista */
-            if (cod && estadoCod[cod] === 'activado') return;
-            lista.push({ fuente: 'registro', nombre: x.nombre || '', email: x.email || '', telefono: x.telefono || '', direccion: x.direccion || '', codigo: cod, estado: cod ? (estadoCod[cod] || 'disponible') : '', envioPendiente: x.envioPendiente !== false, fecha: x.fecha || '' });
-        });
-        cliSnap.forEach(d => {
-            const c = d.data() || {};
-            const em = String(c.email || '').toLowerCase();
-            if (!em || reclamoEmails.has(em)) return;
-            if ((c.promoBonuGift || {}).codigo) return;
-            lista.push({ fuente: 'cliente', nombre: c.nombre || '', email: c.email || '', telefono: c.telefono || '', direccion: (typeof c.direccion === 'string' ? c.direccion : ''), codigo: '', estado: '', envioPendiente: true, fecha: c.fechaRegistro || '' });
-        });
-        lista.sort((a, b) => ((b.codigo ? 1 : 0) - (a.codigo ? 1 : 0)) || String(b.fecha || '').localeCompare(String(a.fecha || '')));
-        res.json({ success: true, total: lista.length, lista: lista.slice(0, 400) });
-    } catch (e) {
-        console.error('❌ Error bonugift-atorados:', e.message);
-        res.status(500).json({ success: false, error: e.message });
-    }
-});
-
-/* ========== [LISTA-TODO 2026-11-19] CADA BONÜGIFT PARA EL PANEL ==========
-   El dueño del sitio pidió ver CADA BonüGift: las que se están activando (activadas,
-   con quién y cuándo) y las que NO SE ENTREGARON BIEN (ya tienen dueño pero siguen
-   'disponible' → el cliente las tiene pero su saldo NO funciona al pagar), más el
-   inventario sin dueño. Todo en UNA lista con botón de activar desde ahí. */
-app.get('/api/bonugift-codigos', verificarAdmin, async (req, res) => {
-    try {
-        if (!firestore) return res.status(500).json({ success: false, error: 'Base de datos no disponible en el servidor' });
-        const [bgSnap, claimsSnap, cliSnap] = await Promise.all([
-            firestore.collection('bonugift').limit(1000).get(),
-            firestore.collection('bonugift_claims').get(),
-            firestore.collection('clientes').limit(800).get()
-        ]);
-        /* Dueño por código: primero el reclamo del registro (tiene envioPendiente del correo),
-           después el doc de cliente si el reclamo no lo trajo */
-        const duenioPorCodigo = new Map();
-        claimsSnap.forEach(d => { const x = d.data() || {}; if (x.codigo) duenioPorCodigo.set(String(x.codigo).toUpperCase(), { nombre: x.nombre || '', email: x.email || '', telefono: x.telefono || '', uid: x.uid || '', envioPendiente: x.envioPendiente !== false, fecha: x.fecha || '' }); });
-        cliSnap.forEach(d => { const c = d.data() || {}; const cod = (c.promoBonuGift || {}).codigo; if (cod && !duenioPorCodigo.has(String(cod).toUpperCase())) duenioPorCodigo.set(String(cod).toUpperCase(), { nombre: c.nombre || '', email: c.email || '', telefono: c.telefono || '', uid: d.id, envioPendiente: true, fecha: c.fechaRegistro || '' }); });
-        const lista = [];
-        bgSnap.forEach(d => {
-            const x = d.data() || {};
-            const duenio = duenioPorCodigo.get(String(d.id).toUpperCase()) || null;
-            const activada = x.estado === 'activado';
-            const situacion = activada ? 'activada' : (duenio ? 'sin-entregar' : 'inventario');
-            lista.push({
-                codigo: d.id,
-                monto: Number(x.monto) || 0,
-                estado: x.estado || 'disponible',
-                duenio: duenio,
-                envioPendiente: duenio ? (duenio.envioPendiente !== false) : null,
-                activadoEmail: x.activadoEmail || null,
-                activadoEn: x.activadoEn || null,
-                lote: x.lote || '',
-                situacion: situacion,
-                fecha: x.activadoEn || (duenio && duenio.fecha) || ''
+        snap.forEach(d => {
+            const b = d.data() || {};
+            const email = String(b.reclamadoEmail || '').toLowerCase();
+            const cl = claimPorEmail[email] || {};
+            codigos.push({
+                codigo: b.codigo || d.id,
+                monto: b.monto || 1000,
+                estado: b.estado || 'disponible',
+                dinamica: b.dinamica || cl.dinamica || '',
+                email: b.reclamadoEmail || cl.email || '',
+                nombre: cl.nombre || '',
+                fecha: b.creadoEn || cl.fecha || '',
+                envioPendiente: !!cl.envioPendiente,
+                correoEnviado: email ? !cl.envioPendiente : false,
+                activado: !!b.activadoEmail,
+                activadoEmail: b.activadoEmail || null,
+                activadoEn: b.activadoEn || null
             });
         });
-        const ordenS = { 'sin-entregar': 0, 'activada': 1, 'inventario': 2 };
-        lista.sort((a, b) => (ordenS[a.situacion] - ordenS[b.situacion]) || String(b.fecha || '').localeCompare(String(a.fecha || '')));
-        res.json({
+        codigos.sort((a, b2) => String(a.fecha || '').localeCompare(String(b2.fecha || '')));
+        return res.json({
             success: true,
-            total: lista.length,
-            activadas: lista.filter(x => x.situacion === 'activada').length,
-            sinEntregar: lista.filter(x => x.situacion === 'sin-entregar').length,
-            inventario: lista.filter(x => x.situacion === 'inventario').length,
-            lista: lista.slice(0, 600)
+            total: codigos.length,
+            activados: codigos.filter(c => c.activado).length,
+            pendientesCorreo: codigos.filter(c => c.envioPendiente).length,
+            codigos: codigos
         });
-    } catch (e) {
-        console.error('❌ Error bonugift-codigos:', e.message);
-        res.status(500).json({ success: false, error: e.message });
-    }
-});
-
-/* ========== [MARKETING 2026-11-19] LISTAS DE CORREOS Y TELÉFONOS PARA CAMPAÑAS ==========
-   El dueño pidió: una lista con TODOS los correos con los que se registra la gente,
-   con casilla para marcar a quien ya le mandó (o le va a mandar) publicidad por
-   correo; y lo mismo con los teléfonos para sus campañas de WhatsApp.
-   Las casillas se GUARDAN en la base para que queden marcadas aunque recargue la
-   página o cambie de computadora: clientes.mkCorreo / clientes.mkWhatsapp, y para
-   reclamos de la promoción que no tienen doc de cliente → marketing_marcas/{email}. */
-app.get('/api/admin/marketing-contactos', verificarAdmin, async (req, res) => {
-    try {
-        if (!firestore) return res.status(500).json({ success: false, error: 'Base de datos no disponible en el servidor' });
-        const [cliSnap, claimsSnap, marcasSnap] = await Promise.all([
-            firestore.collection('clientes').limit(1000).get(),
-            firestore.collection('bonugift_claims').get(),
-            firestore.collection('marketing_marcas').get()
-        ]);
-        const marcas = {};
-        marcasSnap.forEach(d => { marcas[d.id] = d.data() || {}; });
-        const vistosEmail = new Set();
-        const contactos = [];
-        cliSnap.forEach(d => {
-            const c = d.data() || {};
-            const em = String(c.email || '').toLowerCase().trim();
-            if (em) vistosEmail.add(em);
-            contactos.push({
-                id: d.id,
-                fuente: 'cliente',
-                nombre: c.nombre || '',
-                email: em,
-                telefono: String(c.telefono || '').trim(),
-                fecha: c.fechaRegistro || c.fechaCreacion || '',
-                aceptaMarketing: c.aceptaMarketing !== false,
-                mkCorreo: !!c.mkCorreo,
-                mkWhatsapp: !!c.mkWhatsapp,
-                saldo: Number(c.cashbackBalance) || 0,
-                tieneGift: !!(c.promoBonuGift || {}).codigo
-            });
-        });
-        claimsSnap.forEach(d => {
-            const x = d.data() || {};
-            const em = String(x.email || '').toLowerCase().trim();
-            if (!em || vistosEmail.has(em)) return;
-            vistosEmail.add(em);
-            const m = marcas[em] || {};
-            contactos.push({
-                id: 'claim:' + em,
-                fuente: 'claim',
-                nombre: x.nombre || '',
-                email: em,
-                telefono: String(x.telefono || '').trim(),
-                fecha: x.fecha || '',
-                aceptaMarketing: true,
-                mkCorreo: !!m.mkCorreo,
-                mkWhatsapp: !!m.mkWhatsapp,
-                saldo: 0,
-                tieneGift: !!x.codigo
-            });
-        });
-        contactos.sort((a, b) => String(b.fecha || '').localeCompare(String(a.fecha || '')) || String(a.nombre || '').localeCompare(String(b.nombre || '')));
-        res.json({
-            success: true,
-            total: contactos.length,
-            conEmail: contactos.filter(c => c.email).length,
-            conTelefono: contactos.filter(c => c.telefono).length,
-            marcadosCorreo: contactos.filter(c => c.mkCorreo).length,
-            marcadosWhatsapp: contactos.filter(c => c.mkWhatsapp).length,
-            contactos: contactos.slice(0, 1200)
-        });
-    } catch (e) {
-        console.error('❌ Error marketing-contactos:', e.message);
-        res.status(500).json({ success: false, error: e.message });
-    }
-});
-
-app.post('/api/admin/marketing-marcar', giftEmailLimiter, verificarAdmin, async (req, res) => {
-    try {
-        if (!firestore) return res.status(500).json({ success: false, error: 'Base de datos no disponible en el servidor' });
-        const b = req.body || {};
-        const tipo = b.tipo === 'whatsapp' ? 'whatsapp' : 'correo';
-        const campo = tipo === 'whatsapp' ? 'mkWhatsapp' : 'mkCorreo';
-        const marcado = !!b.marcado;
-        const ids = Array.isArray(b.ids) ? b.ids.slice(0, 1200).map(x => String(x)) : (b.id ? [String(b.id)] : []);
-        if (!ids.length) return res.status(400).json({ success: false, error: 'Falta el id del contacto' });
-        const hoy = new Date().toISOString();
-        let actualizados = 0;
-        /* Firestore admite máx. 500 escrituras por lote: se hacen tandas de 400 */
-        for (let i = 0; i < ids.length; i += 400) {
-            const tanda = ids.slice(i, i + 400);
-            const batch = firestore.batch();
-            tanda.forEach(id => {
-                if (id.startsWith('claim:')) {
-                    const em = id.substring(6).toLowerCase().trim();
-                    if (!em) return;
-                    batch.set(firestore.collection('marketing_marcas').doc(em), { email: em, [campo]: marcado, mkActualizado: hoy }, { merge: true });
-                } else {
-                    batch.set(firestore.collection('clientes').doc(id), { [campo]: marcado, mkActualizado: hoy }, { merge: true });
-                }
-                actualizados++;
-            });
-            await batch.commit();
-        }
-        console.log(`📣 Marketing: ${marcado ? 'MARCADOS' : 'DESMARCADOS'} ${actualizados} contactos (${tipo})`);
-        res.json({ success: true, actualizados: actualizados, tipo: tipo, marcado: marcado });
-    } catch (e) {
-        console.error('❌ Error marketing-marcar:', e.message);
-        res.status(500).json({ success: false, error: e.message });
-    }
-});
-
-/* ========== [AUTO-TODO 2026-11-18] ACTIVACIÓN 100% EN EL SERVIDOR ==========
-   CAUSA DE LAS 8 SIN ACTIVARSE: la activación de respaldo se hacía con una transacción
-   DEL NAVEGADOR sobre `bonugift` y `clientes`, y las reglas de seguridad de Firestore
-   la bloquean ("Missing or insufficient permissions" al ESCRIBIR): el código quedaba
-   'disponible' para siempre aunque el cliente estuviera registrado.
-   SOLUCIÓN: el cliente pide esta ruta y la SDK de Admin (que ignora esas reglas) activa
-   el código y acredita el saldo AQUÍ. Solo activa códigos VINCULADOS al propio cliente
-   (su reclamo, su correo o su doc de cliente): nadie puede activar el código de otro
-   ni códigos de inventario sin asignar. Las de $2,000 siguen pidiendo dirección EUA. */
-function bgVinculoPropio(code, email, uid, claimData, cliData) {
-    const em = String(email || '').toLowerCase();
-    if (code.reclamadoEmail && em && String(code.reclamadoEmail).toLowerCase() === em) return true;
-    if (claimData && claimData.codigo && String(claimData.codigo).toUpperCase() === String(code.codigo || '').toUpperCase()) return true;
-    if (cliData && (cliData.promoBonuGift || {}).codigo && String((cliData.promoBonuGift || {}).codigo).toUpperCase() === String(code.codigo || '').toUpperCase()) return true;
-    return false;
-}
-app.post('/api/bonugift-activar', claimGiftLimiter, async (req, res) => {
-    try {
-        if (!firestore) return res.status(500).json({ success: false, error: 'Base de datos no disponible en el servidor' });
-        const b = req.body || {};
-        const codigo = String(b.codigo || '').trim().toUpperCase().replace(/\s+/g, '');
-        const email = String(b.email || '').trim().toLowerCase();
-        let uid = String(b.uid || '').trim().substring(0, 64);
-        if (!codigo) return res.status(400).json({ success: false, error: 'Falta el código' });
-        if (!uid && !email) return res.status(400).json({ success: false, error: 'Inicia sesión para activar tu BonüGift' });
-        const claimId = email ? email.replace(/[^a-z0-9@._-]/g, '_') : null;
-        const [bgSnap, claimSnap, cliSnap] = await Promise.all([
-            firestore.collection('bonugift').doc(codigo).get(),
-            claimId ? firestore.collection('bonugift_claims').doc(claimId).get().catch(() => null) : Promise.resolve(null),
-            uid ? firestore.collection('clientes').doc(uid).get().catch(() => null) : Promise.resolve(null)
-        ]);
-        if (!bgSnap.exists) return res.status(404).json({ success: false, error: 'Ese código no existe. Revisa que esté bien escrito.' });
-        const code = Object.assign({ codigo: codigo }, bgSnap.data() || {});
-        const claimData = (claimSnap && claimSnap.exists) ? claimSnap.data() : null;
-        const cliData = (cliSnap && cliSnap.exists) ? cliSnap.data() : null;
-        if (!uid && claimData && claimData.uid) uid = String(claimData.uid).substring(0, 64);
-        /* Ya activada: si es SU cuenta, es la activación automática del registro — OK sin doble crédito */
-        if (code.estado === 'activado') {
-            const propioYa = (code.activadoPor && code.activadoPor === uid)
-                || (code.activadoEmail && email && String(code.activadoEmail).toLowerCase() === email)
-                || bgVinculoPropio(code, email, uid, claimData, cliData);
-            if (!propioYa) return res.status(403).json({ success: false, error: 'Ese código ya fue activado por otra cuenta.' });
-            return res.json({ success: true, codigo: codigo, monto: code.monto, yaEstaba: true });
-        }
-        if (!bgVinculoPropio(code, email, uid, claimData, cliData)) {
-            return res.status(403).json({ success: false, error: 'Este código no está asignado a tu cuenta. Escríbenos por WhatsApp y lo conectamos.' });
-        }
-        if (Number(code.monto) === 2000 && !(b.direccionEUA && typeof b.direccionEUA === 'object' && b.direccionEUA.pais)) {
-            return res.json({ success: false, needsEUA: true, error: 'Las BonüGift de $2,000 MXN se activan solo con dirección en EUA.' });
-        }
-        const montoCred = Number(code.monto) > 0 ? Number(code.monto) : 1000;
-        await firestore.runTransaction(async (tx) => {
-            const re = await tx.get(bgSnap.ref);
-            if (!re.exists) throw new Error('Ese código no existe.');
-            const d2 = re.data() || {};
-            if (d2.estado === 'activado' && !((d2.activadoPor && d2.activadoPor === uid) || (d2.activadoEmail && email && String(d2.activadoEmail).toLowerCase() === email))) {
-                throw new Error('Ese código ya fue activado por otra cuenta.');
-            }
-            const activarAhora = d2.estado !== 'activado';
-            tx.update(bgSnap.ref, Object.assign({
-                estado: 'activado',
-                activadoPor: d2.activadoPor || uid || null,
-                activadoEmail: d2.activadoEmail || email || null,
-                activadoEn: d2.activadoEn || new Date().toISOString(),
-                autoActivada: true
-            }, b.direccionEUA ? { direccion: b.direccionEUA } : {}));
-            /* Crédito UNA sola vez: solo si esta pasada lo activó */
-            if (activarAhora && uid) {
-                tx.set(firestore.collection('clientes').doc(uid), { cashbackBalance: admin.firestore.FieldValue.increment(montoCred) }, { merge: true });
-            }
-            if (activarAhora && claimId) {
-                tx.set(firestore.collection('bonugift_claims').doc(claimId), { autoActivada: true, saldoAcreditado: montoCred, envioPendiente: false }, { merge: true });
-            }
-        });
-        console.log('⚡ BonüGift ' + codigo + ' ACTIVADA vía servidor para ' + (email || uid) + ' (saldo +' + montoCred + ')');
-        res.json({ success: true, codigo: codigo, monto: code.monto, yaEstaba: false, saldoAcreditado: montoCred });
-    } catch (e) {
-        console.error('❌ Error bonugift-activar:', e.message);
-        res.status(400).json({ success: false, error: e.message });
-    }
-});
-
-/* ========== [AUTO-TODO 2026-11-18] BOTÓN ⚡ DEL PANEL: ACTIVAR TODAS LAS PENDIENTES ==========
-   Busca TODO código 'disponible' que YA TENGA DUEÑO (aparece en bonugift_claims o en
-   clientes.promoBonuGift.codigo) y lo activa con transacción: estado 'activado' + saldo
-   $1,000 acreditado UNA SOLA VEZ a su cuenta. Los códigos sin dueño (inventario sin
-   asignar) NO se tocan. Arregla de una sola pasada las atoradas de la lista 🆘. */
-app.post('/api/bonugift-activar-todas', giftEmailLimiter, verificarAdmin, async (req, res) => {
-    try {
-        if (!firestore) return res.status(500).json({ success: false, error: 'Base de datos no disponible en el servidor' });
-        const [bgSnap, claimsSnap, cliSnap] = await Promise.all([
-            firestore.collection('bonugift').limit(1000).get(),
-            firestore.collection('bonugift_claims').get(),
-            firestore.collection('clientes').limit(800).get()
-        ]);
-        /* Dueño por código: primero el reclamo del registro (email+uid), luego el doc de cliente */
-        const duenioPorCodigo = new Map();
-        claimsSnap.forEach(d => { const x = d.data() || {}; if (x.codigo) duenioPorCodigo.set(String(x.codigo).toUpperCase(), { email: x.email || '', uid: x.uid || '', nombre: x.nombre || '' }); });
-        cliSnap.forEach(d => { const c = d.data() || {}; const cod = (c.promoBonuGift || {}).codigo; if (cod && !duenioPorCodigo.has(String(cod).toUpperCase())) duenioPorCodigo.set(String(cod).toUpperCase(), { email: c.email || '', uid: d.id, nombre: c.nombre || '' }); });
-        const activadas = [], saltadas = [], fallidas = [];
-        let nSalt = 0, nFall = 0;
-        for (const docB of bgSnap.docs) {
-            const code = docB.data() || {};
-            if (code.estado === 'activado') continue;
-            const duenio = duenioPorCodigo.get(String(docB.id).toUpperCase()) || null;
-            if (!duenio || (!duenio.uid && !duenio.email)) {
-                nSalt++;
-                if (saltadas.length < 60) saltadas.push({ codigo: docB.id, motivo: 'sin dueño conocido (inventario sin asignar)' });
-                continue;
-            }
-            try {
-                await firestore.runTransaction(async (tx) => {
-                    const re = await tx.get(docB.ref);
-                    if (!re.exists) throw new Error('ya no existe');
-                    const d2 = re.data() || {};
-                    if (d2.estado === 'activado') throw new Error('ya estaba activada');
-                    const montoCred = Number(d2.monto) > 0 ? Number(d2.monto) : 1000;
-                    tx.update(docB.ref, { estado: 'activado', activadoPor: duenio.uid || null, activadoEmail: duenio.email || null, activadoEn: new Date().toISOString(), autoActivada: true });
-                    if (duenio.uid) tx.set(firestore.collection('clientes').doc(duenio.uid), { cashbackBalance: admin.firestore.FieldValue.increment(montoCred) }, { merge: true });
-                    const claimId = String(duenio.email || '').toLowerCase().replace(/[^a-z0-9@._-]/g, '_');
-                    if (claimId) tx.set(firestore.collection('bonugift_claims').doc(claimId), { codigo: docB.id, monto: montoCred, autoActivada: true, saldoAcreditado: montoCred, envioPendiente: false }, { merge: true });
-                });
-                if (activadas.length < 60) activadas.push({ codigo: docB.id, email: duenio.email, uid: duenio.uid });
-            } catch (e2) {
-                if (/ya estaba activada/.test(String(e2.message))) { nSalt++; if (saltadas.length < 60) saltadas.push({ codigo: docB.id, motivo: 'ya estaba activada' }); }
-                else { nFall++; if (fallidas.length < 60) fallidas.push({ codigo: docB.id, email: duenio.email, error: e2.message }); }
-            }
-        }
-        waEnviarCallMeBot('⚡ BONÜGIFT — ACTIVACIÓN MASIVA DESDE EL PANEL\n✅ Activadas ahora: ' + activadas.length + ' (saldo acreditado a cada cuenta)\n⏭️ Omitidas: ' + nSalt + ' (inventario sin dueño o ya activadas)\n⚠️ Fallidas: ' + nFall + '\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' })).catch(() => {});
-        console.log('⚡ activar-todas: ' + activadas.length + ' activadas, ' + nSalt + ' omitidas, ' + nFall + ' fallidas');
-        res.json({ success: true, totalActivadas: activadas.length, activadas: activadas, totalSaltadas: nSalt, saltadas: saltadas, totalFallidas: nFall, fallidas: fallidas });
-    } catch (e) {
-        console.error('❌ Error bonugift-activar-todas:', e.message);
-        res.status(500).json({ success: false, error: e.message });
-    }
-});
-
-/* ========== [SALDO-SERVIDOR 2026-11-18] EL SALDO LO LEE EL SERVIDOR ==========
-   Los clientes NO veían su saldo aunque el servidor ya lo hubiera acreditado:
-   la página leía clientes/{uid} desde el NAVEGADOR y las reglas de Firestore
-   bloqueaban esa lectura (el mismo problema que tenía el panel). Ahora la página
-   pide su saldo AQUÍ con su token: el servidor lo lee con Admin y responde siempre. */
-app.get('/api/bonugift-saldo', verificarAuthOpcional, async (req, res) => {
-    try {
-        if (!firestore) return res.status(500).json({ success: false, error: 'Base de datos no disponible en el servidor' });
-        if (!req.user || !req.user.uid) return res.status(401).json({ success: false, error: 'Inicia sesión para ver tu saldo' });
-        const s = await firestore.collection('clientes').doc(req.user.uid).get();
-        const d = s.exists ? (s.data() || {}) : {};
-        const codigo = (d.promoBonuGift || {}).codigo || null;
-        let estado = null;
-        if (codigo) {
-            const bg = await firestore.collection('bonugift').doc(String(codigo)).get().catch(() => null);
-            estado = bg && bg.exists ? ((bg.data() || {}).estado || null) : null;
-        }
-        res.json({ success: true, uid: req.user.uid, saldo: Number(d.cashbackBalance) || 0, codigo: codigo, estado: estado, promoBonuGift: d.promoBonuGift || null, likes: Array.isArray(d.likes) ? d.likes.slice(0, 50) : [] });
-    } catch (e) {
-        console.error('❌ Error bonugift-saldo:', e.message);
-        res.status(500).json({ success: false, error: e.message });
-    }
-});
-
-/* ========== [ACTIVAR-CLIENTE 2026-11-18] BOTÓN «ACTIVAR BONÜGIFT» POR PERSONA ==========
-   La lista de registrados del panel tiene un botón por persona: el servidor busca
-   su código (cliente → reclamo → bonugift por correo) o CREA uno nuevo, lo deja
-   ACTIVADO y acredita el saldo UNA SOLA VEZ (transacción). Con esto ningún registro
-   se queda sin su BonüGift aunque todo lo demás haya fallado. Devuelve nombre,
-   correo y teléfono para que el panel abra WhatsApp con el mensaje listo. */
-app.post('/api/bonugift-activar-cliente', giftEmailLimiter, verificarAdmin, async (req, res) => {
-    try {
-        if (!firestore) return res.status(500).json({ success: false, error: 'Base de datos no disponible en el servidor' });
-        const b = req.body || {};
-        const uidQ = String(b.uid || '').trim().substring(0, 64);
-        const emailQ = String(b.email || '').trim().toLowerCase();
-        if (!uidQ && !emailQ) return res.status(400).json({ success: false, error: 'Falta el uid o el correo del cliente' });
-
-        /* 1) Documento del cliente: por uid, o buscándolo por correo */
-        let cliRef = null, cli = null;
-        if (uidQ) {
-            const s = await firestore.collection('clientes').doc(uidQ).get();
-            if (s.exists) { cliRef = s.ref; cli = s.data() || {}; }
-        }
-        if (!cli && emailQ) {
-            const q = await firestore.collection('clientes').where('email', '==', emailQ).limit(1).get();
-            if (!q.empty) { cliRef = q.docs[0].ref; cli = q.docs[0].data() || {}; }
-        }
-        /* 2) Su reclamo del registro (si existe) */
-        const claimId = emailQ ? emailQ.replace(/[^a-z0-9@._-]/g, '_') : (cli ? String(cli.email || '').toLowerCase().replace(/[^a-z0-9@._-]/g, '_') : null);
-        let claim = null;
-        if (claimId) {
-            const s = await firestore.collection('bonugift_claims').doc(claimId).get().catch(() => null);
-            claim = s && s.exists ? (s.data() || {}) : null;
-        }
-        const uidFinal = uidQ || (cliRef ? cliRef.id : null) || (claim && claim.uid) || null;
-        const emailFinal = emailQ || String((cli && cli.email) || (claim && claim.email) || '').toLowerCase();
-
-        /* 3) Su código: cliente → reclamo → bonugift por correo → crear uno nuevo */
-        let codigo = String((cli && (cli.promoBonuGift || {}).codigo) || (claim && claim.codigo) || '').toUpperCase() || null;
-        if (!codigo && emailFinal) {
-            const q = await firestore.collection('bonugift').where('reclamadoEmail', '==', emailFinal).limit(1).get().catch(() => null);
-            if (q && !q.empty) codigo = q.docs[0].id;
-        }
-        let creadoNuevo = false;
-        if (!codigo) {
-            for (let i = 0; i < 12; i++) {
-                const c = bonuGiftCodigoNavidad();
-                const ex = await firestore.collection('bonugift').doc(c).get();
-                if (!ex.exists) { codigo = c; creadoNuevo = true; break; }
-            }
-            if (!codigo) return res.status(500).json({ success: false, error: 'No se pudo generar un código nuevo, intenta de nuevo' });
-        }
-
-        /* 4) Activar + acreditar UNA sola vez (transacción server-side) */
-        const bgRef = firestore.collection('bonugift').doc(codigo);
-        const montoCred = 1000;
-        const ahoraISO = new Date().toISOString();
-        let activadoAhora = false;
-        await firestore.runTransaction(async (tx) => {
-            const re = await tx.get(bgRef);
-            const d2 = re.exists ? (re.data() || {}) : {};
-            const activarAhora = (d2.estado || '') !== 'activado';
-            const montoReal = Number(d2.monto) > 0 ? Number(d2.monto) : montoCred;
-            tx.set(bgRef, {
-                codigo: codigo, monto: montoReal, estado: 'activado',
-                lote: d2.lote || 'PROMO-NAVIDAD2026',
-                creadoEn: d2.creadoEn || ahoraISO,
-                activadoPor: d2.activadoPor || uidFinal || null,
-                activadoEmail: d2.activadoEmail || emailFinal || null,
-                activadoEn: d2.activadoEn || ahoraISO,
-                autoActivada: true,
-                dinamica: d2.dinamica || (claim && claim.dinamica) || 'registro',
-                reclamadoEmail: d2.reclamadoEmail || emailFinal || null,
-                rescatadoPor: (req.user && req.user.email) || 'admin', rescatadoEn: ahoraISO
-            }, { merge: true });
-            if (uidFinal) {
-                const cliUpd = { promoBonuGift: Object.assign({}, (cli && cli.promoBonuGift) || {}, { codigo: codigo, codigoEnviadoEn: ((cli && cli.promoBonuGift) || {}).codigoEnviadoEn || ahoraISO }) };
-                /* Crédito SOLO si esta pasada lo activó: si ya estaba 'activado', su saldo ya lo incluyen */
-                if (activarAhora) cliUpd.cashbackBalance = admin.firestore.FieldValue.increment(montoReal);
-                tx.set(firestore.collection('clientes').doc(uidFinal), cliUpd, { merge: true });
-            }
-            if (claimId) {
-                const claimUpd = { codigo: codigo, monto: montoReal, envioPendiente: false, rescatadoEn: ahoraISO };
-                if (activarAhora) { claimUpd.autoActivada = true; claimUpd.saldoAcreditado = montoReal; }
-                tx.set(firestore.collection('bonugift_claims').doc(claimId), claimUpd, { merge: true });
-            }
-            activadoAhora = activarAhora;
-        });
-        const nombre = (cli && cli.nombre) || (claim && claim.nombre) || '';
-        const telefono = (cli && cli.telefono) || (claim && claim.telefono) || '';
-        const saldoNuevo = Number((cli && cli.cashbackBalance) || 0) + (activadoAhora ? montoCred : 0);
-        waEnviarCallMeBot('⚡ BONÜGIFT ACTIVADA DESDE EL PANEL\n👤 ' + waSanitizar(nombre || 'Cliente', 60) + '\n📧 ' + waSanitizar(emailFinal, 60) + '\n💳 Código: ' + codigo + (creadoNuevo ? ' (NUEVO)' : '') + '\n✅ ' + (activadoAhora ? 'ACTIVADA ahora — saldo $1,000 acreditado' : 'Ya estaba activada (sin doble crédito)') + '\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' })).catch(() => {});
-        console.log('⚡ activar-cliente ' + codigo + ' → ' + emailFinal + (activadoAhora ? ' (activada + saldo)' : ' (ya estaba)'));
-        res.json({ success: true, codigo: codigo, monto: montoCred, creadoNuevo: creadoNuevo, yaEstaba: !activadoAhora, activadoAhora: activadoAhora, nombre: nombre, email: emailFinal, telefono: telefono, saldo: saldoNuevo });
-    } catch (e) {
-        console.error('❌ Error bonugift-activar-cliente:', e.message);
-        res.status(500).json({ success: false, error: e.message });
+    } catch (error) {
+        console.error('❌ Error bonugift-codigos:', error.message);
+        return res.status(500).json({ success: false, error: error.message });
     }
 });
 
@@ -2629,9 +2071,9 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
         const pasos = Math.max(0, Math.min(5, parseInt(b.pasos, 10) || 0));
         let msg;
         if(b.dinamica){
-            msg = '🎄 DINÁMICA COMPLETA EN BONÜ.COM\n\n👤 ' + waSanitizar(b.nombre, 60) + '\n📧 ' + waSanitizar(b.email, 60) + '\n✅ 5 likes ❤️ + pasos de redes\n👉 Panel → Promoción: asigna su BonüGift $1,000';
+            msg = '🎄 DINÁMICA DECLARADA EN BONÜ.COM\n\n👤 ' + waSanitizar(b.nombre, 60) + '\n📧 ' + waSanitizar(b.email, 60) + '\n✅ Dinámica navideña declarada (Facebook/TikTok/WhatsApp)\n👉 El código se crea SOLO al registrarse y se muestra en pantalla. Panel → Promoción solo si falta reasignar';
         } else {
-            msg = '🔔 NUEVO REGISTRO EN BONÜ.COM\n\n👤 ' + waSanitizar(b.nombre, 60) + '\n📧 ' + waSanitizar(b.email, 60) + '\n📱 ' + waSanitizar(b.telefono || '', 30) + (b.direccion ? '\n🏠 ' + waSanitizar(b.direccion, 140) : '') + '\n🏷️ ' + (b.tipo === 'vendedor' ? 'Vendedor' : 'Cliente') + '\n🎁 BonüGift: asignada automáticamente (Merry Christmas)\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' });
+            msg = '🔔 NUEVO REGISTRO EN BONÜ.COM\n\n👤 ' + waSanitizar(b.nombre, 60) + '\n📧 ' + waSanitizar(b.email, 60) + '\n📱 ' + waSanitizar(b.telefono, 30) + '\n🏷️ ' + (b.tipo === 'vendedor' ? 'Vendedor' : 'Cliente') + '\n🎯 Dinámica: ' + pasos + '/5 pasos declarados\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' });
         }
         const r = await waEnviarCallMeBot(msg);
         if(!r.ok) return res.status(502).json({ success: false, error: r.error || ('CallMeBot respondió ' + r.status) });
@@ -2641,7 +2083,6 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'SHARE-IMG5 2026-11-21',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -2736,10 +2177,7 @@ app.get('/api/products', async (req, res) => {
             const data = doc.data();
             // Optimizar imágenes con Cloudinary
             const optimizedData = getOptimizedProductImages(data);
-            /* [SHARE-IMG 2026-11-19] id REAL al final: algunos productos guardan un campo "id"
-               interno propio y antes lo tapaba el id verdadero del documento — con ese id falso
-               la vista previa al compartir no encontraba el producto y salía sin imagen. */
-            productos.push(Object.assign({}, optimizedData, { id: doc.id }));
+            productos.push({ id: doc.id, ...optimizedData });
         });
         
         if (search?.trim()) {
@@ -2764,16 +2202,7 @@ app.get('/api/products/:id', async (req, res) => {
     }
     
     try {
-        /* [SHARE-IMG 2026-11-19] id real primero; si no existe, respaldo por el campo id interno */
-        let productDoc = await firestore.collection('productos').doc(req.params.id).get();
-        if (!productDoc.exists && /^\d+$/.test(String(req.params.id))) {
-            const altN = await firestore.collection('productos').where('id', '==', Number(req.params.id)).limit(1).get().catch(() => null);
-            if (altN && !altN.empty) productDoc = altN.docs[0];
-        }
-        if (!productDoc.exists) {
-            const altS = await firestore.collection('productos').where('id', '==', String(req.params.id)).limit(1).get().catch(() => null);
-            if (altS && !altS.empty) productDoc = altS.docs[0];
-        }
+        const productDoc = await firestore.collection('productos').doc(req.params.id).get();
         
         if (!productDoc.exists) {
             return res.status(404).json({ success: false, error: 'Producto no encontrado' });
@@ -2784,7 +2213,7 @@ app.get('/api/products/:id', async (req, res) => {
         
         res.json({ 
             success: true, 
-            producto: Object.assign({}, optimizedData, { id: productDoc.id }) 
+            producto: { id: productDoc.id, ...optimizedData } 
         });
     } catch (error) {
         res.status(500).json({ success: false, error: error.message });
@@ -3184,52 +2613,22 @@ function traficoRegistrarVisita(){
     } catch (e) { /* nunca romper el tracking */ }
 }
 app.post('/api/tracking/visita', async (req, res) => {
-    const { pagina = '/', origen = 'directo', dispositivo = 'desktop', deviceId = '', excluido = false } = req.body;
+    const { pagina = '/', origen = 'directo', dispositivo = 'desktop' } = req.body;
     traficoRegistrarVisita();
     if (!firestore) return res.json({ success: true });
     
-    /* [VISITAS-OWNER 2026-11-20] detectar sesión ADMIN por el token: esas visitas son del
-       dueño y NO se cuentan. También se excluye si el dispositivo mandó excluido=true
-       (botón «🚫 Excluir ESTE dispositivo» del panel). */
-    let esAdminSesion = false;
     try {
-        const authHeader = req.headers.authorization;
-        if (authHeader?.startsWith('Bearer ')) {
-            const decoded = await admin.auth().verifyIdToken(authHeader.split('Bearer ')[1]);
-            esAdminSesion = decoded.admin === true;
-            if (!esAdminSesion) {
-                const adminDoc = await firestore.collection('admins').doc(decoded.uid).get();
-                esAdminSesion = adminDoc.exists;
-            }
-        }
-    } catch { esAdminSesion = false; }
-    const noCuenta = esAdminSesion || excluido === true || excluido === 'true' || excluido === 1;
-    
-    try {
-        const dvLimpio = String(deviceId || '').replace(/[^a-zA-Z0-9\-_]/g, '').slice(0, 48);
         await firestore.collection('trafico').add({ 
-            pagina: String(pagina || '/').slice(0, 200), 
-            origen: String(origen || 'directo').slice(0, 40), 
-            dispositivo: String(dispositivo || 'desktop').slice(0, 20), 
-            deviceId: dvLimpio,
-            esAdmin: noCuenta,
+            pagina, 
+            origen, 
+            dispositivo, 
             fecha: new Date().toISOString(), 
             ip: req.ip 
         });
+        res.json({ success: true });
     } catch { 
-        /* nunca romper el tracking */ 
+        res.json({ success: true }); 
     }
-    
-    /* [VISITAS-OWNER 2026-11-20] solo las visitas de las DEMÁS personas suman el contador */
-    if (!noCuenta) {
-        try {
-            await firestore.collection('config').doc('visitas').set({
-                count: admin.firestore.FieldValue.increment(1),
-                lastVisit: new Date().toISOString()
-            }, { merge: true });
-        } catch { /* si falla el contador, la visita igual quedó en trafico */ }
-    }
-    res.json({ success: true, contada: !noCuenta });
 });
 
 /* ========== ADMIN ENDPOINTS MEJORADOS ========== */
@@ -3947,50 +3346,21 @@ app.post('/api/admin/inventory/movement', verificarAdmin, async (req, res) => {
 
 // Admin endpoints existentes
 app.get('/api/admin/trafico', verificarAdmin, async (req, res) => {
-    if (!firestore) return res.json({ total: 0, hoy: 0, mes: 0, unicos: 0 });
+    if (!firestore) return res.json({ total: 0, hoy: 0, mes: 0 });
     
     try {
         const snap = await firestore.collection('trafico').get();
         const hoy = new Date().toISOString().split('T')[0];
         let total = 0, hoyCount = 0;
-        const dispositivosVistos = new Set();
         
         snap.forEach(doc => { 
-            const d = doc.data();
-            /* [VISITAS-OWNER 2026-11-20] las visitas del dueño (esAdmin) no cuentan en nada */
-            if (d.esAdmin === true) return;
             total++; 
-            if (d.fecha?.startsWith(hoy)) hoyCount++; 
-            /* [VISITAS-UNICAS 2026-11-20] únicos = dispositivos distintos (deviceId);
-               si el registro no trae deviceId, cae a la IP como respaldo */
-            const dv = (d.deviceId || '').trim();
-            if (dv) dispositivosVistos.add(dv);
-            else if (d.ip) dispositivosVistos.add('ip:' + d.ip);
+            if (doc.data().fecha?.startsWith(hoy)) hoyCount++; 
         });
         
-        res.json({ total, hoy: hoyCount, mes: total, unicos: dispositivosVistos.size });
+        res.json({ total, hoy: hoyCount, mes: total });
     } catch (error) { 
-        res.json({ total: 0, hoy: 0, mes: 0, unicos: 0 }); 
-    }
-});
-
-/* [VISITAS-OWNER 2026-11-20] poner el contador de visitas en CERO y borrar el historial de trafico */
-app.post('/api/admin/reset-visitas', verificarAdmin, async (req, res) => {
-    if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
-    try {
-        let borrados = 0;
-        for (;;) {
-            const snap = await firestore.collection('trafico').limit(400).get();
-            if (snap.empty) break;
-            const batch = firestore.batch();
-            snap.forEach(doc => batch.delete(doc.ref));
-            await batch.commit();
-            borrados += snap.size;
-        }
-        await firestore.collection('config').doc('visitas').set({ count: 0, lastVisit: new Date().toISOString() }, { merge: true });
-        res.json({ success: true, borrados, count: 0 });
-    } catch (error) {
-        res.status(500).json({ success: false, error: error.message });
+        res.json({ total: 0, hoy: 0, mes: 0 }); 
     }
 });
 
@@ -4382,165 +3752,37 @@ app.post('/api/admin/set-role', verificarAdmin, async (req, res) => {
     }
 });
 
-/* ========== OPEN GRAPH [SHARE-IMG 2026-11-19] ==========
-   Vista previa al compartir: la IMAGEN DEL PRODUCTO sí sale en WhatsApp/Facebook/TikTok.
-   Por qué no salía (probado en producción con productos reales):
-   1) Los productos de vendedor guardan un campo "id" interno (número): el botón compartía
-      ESE número y el endpoint no encontraba el documento → WhatsApp solo veía el enlace.
-      Ahora si el id no es un documento, se busca por el campo id interno (respaldo).
-   2) Datos raros (descripcion de otro tipo, nombre nulo) tiraban un error y caían al
-      redirect de la home → sin vista previa. Ahora todo se convierte a texto seguro.
-   3) La imagen iba sin normalizar (http://, relativa) y sin optimizar. Ahora siempre
-      https absoluta y pasada por Cloudinary si está configurado (poca peso = WhatsApp
-      la descarga rápido y sí la muestra).
-   4) Etiquetas completas og:* + twitter:* + precio, HTML escapado y cache corto (10 min)
-      para que las correcciones se reflejen rápido en las redes. */
-function ogEsc(s) { return String(s === null || s === undefined ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
-function ogImagenProducto(p) {
-    let im = '';
-    if (Array.isArray(p.imagenes) && p.imagenes.length) im = p.imagenes[0];
-    else if (typeof p.imagenes === 'string' && p.imagenes.trim()) im = p.imagenes;
-    else if (typeof p.imagen === 'string' && p.imagen.trim()) im = p.imagen;
-    else if (typeof p.imagenUrl === 'string' && p.imagenUrl.trim()) im = p.imagenUrl;
-    else if (typeof p.thumbnail === 'string' && p.thumbnail.trim()) im = p.thumbnail;
-    im = String(im || '').trim();
-    if (im.startsWith('//')) im = 'https:' + im;
-    else if (im.startsWith('/')) im = 'https://xn--bon-joa.com' + im;
-    else if (/^http:\/\//i.test(im)) im = 'https://' + im.slice(7);
-    if (!/^https:\/\/\S+$/i.test(im)) im = 'https://xn--bon-joa.com/og-image.jpg';
-    /* [SHARE-IMG2 2026-11-19] Imágenes pesadas: WhatsApp a veces omite la imagen si pesa mucho
-       (en el catálogo real: 53 de 429 pasan de 600KB — 42 de AliExpress y 11 de CJ — y WhatsApp
-       las salta en silencio). Los CDNs de los proveedores permiten pedir una versión reducida
-       SIN servicios externos ni dependencias nuevas. Verificado EN VIVO sobre el catálogo
-       completo: 177 alicdn con sufijo _640x640.jpg = 177 OK (0 errores, 87.9MB -> 36.2MB,
-       pesadas 42 -> 7) y cj con x-oss-process = todas OK (1196KB -> 131KB). */
-    try {
-        if (/ae01\.alicdn\.com\//i.test(im) && /\.(jpg|jpeg|png)(\?|$)/i.test(im) && !/_\d+x\d+\.(jpg|jpeg|png)/i.test(im)) {
-            /* AliExpress: conserva la extensión original y añade el sufijo de miniatura:
-               xxx.jpg -> xxx.jpg_640x640.jpg (xxx.png -> xxx.png_640x640.jpg) */
-            im = im.replace(/\.(jpg|jpeg|png)(\?|$)/i, function (m0, ext, q) { return '.' + ext + '_640x640.jpg' + (q || ''); });
-        } else if (/\.cjdropshipping\.com\//i.test(im) && !/x-oss-process=/i.test(im)) {
-            /* CJ Dropshipping (cf. y oss-cf.): buckets Alibaba OSS con procesamiento nativo */
-            im += (im.indexOf('?') === -1 ? '?' : '&') + 'x-oss-process=image/resize,w_640/quality,q_80';
-        }
-    } catch (e) {}
-    /* Cloudinary achica la imagen (f_auto,q_auto): WhatsApp descarta imágenes muy pesadas */
-    try { const opt = getOptimizedImageUrl(im, 800, 800); if (opt) im = opt; } catch (e) {}
-    return im;
-}
-async function ogBuscarProducto(idRaw) {
-    const id = String(idRaw || '').trim().substring(0, 150);
-    if (!id) return null;
-    /* 1) Documento directo (id real de Firestore) */
-    const direct = await firestore.collection('productos').doc(id).get();
-    if (direct.exists) return Object.assign({}, direct.data(), { id: direct.id });
-    /* 2) Respaldo: productos de vendedor con su propio campo id (número o texto) */
-    if (/^\d+$/.test(id)) {
-        const qN = await firestore.collection('productos').where('id', '==', Number(id)).limit(1).get().catch(() => null);
-        if (qN && !qN.empty) return Object.assign({}, qN.docs[0].data(), { id: qN.docs[0].id });
-    }
-    const qS = await firestore.collection('productos').where('id', '==', id).limit(1).get().catch(() => null);
-    if (qS && !qS.empty) return Object.assign({}, qS.docs[0].data(), { id: qS.docs[0].id });
-    return null;
-}
+/* ========== OPEN GRAPH ========== */
 app.get('/og/producto/:id', async (req, res) => {
-    const SITE = 'https://xn--bon-joa.com';
-    if (!firestore) return res.redirect(SITE);
+    if (!firestore) return res.redirect('https://xn--bon-joa.com');
+    
     try {
-        const p = await ogBuscarProducto(req.params.id);
-        if (!p) return res.redirect(SITE);
-        const nombre = ogEsc(String(p.nombre || 'Producto Bonü').replace(/\s+/g, ' ').trim().substring(0, 120) || 'Producto Bonü');
-        const precio = Number(p.precioFinal || p.precio || 0);
-        const descTxt = ogEsc(String(p.descripcion || '').replace(/\s+/g, ' ').trim().substring(0, 160));
-        const descripcion = (precio > 0 ? '$' + precio.toFixed(2) + ' MXN · ' : '') + (descTxt || 'Compra en Bonü con cashback y envío gratis');
-        /* [SHARE-IMG3 2026-11-21] CAUSA RAÍZ (verificada en vivo): AliExpress sirve TODAS sus
-           imágenes en formato WebP y WhatsApp NO muestra WebP en las vistas previas de enlaces
-           -> por eso el título y precio salían pero la imagen NUNCA.
-           [SHARE-IMG4 2026-11-21] La imagen AHORA la sirve este MISMO backend en /img-p/…:
-           WhatsApp le pide la imagen a bonu-backend.onrender.com (dominio que YA le funciona,
-           es de donde leyó título y precio). El backend la pide al conversor wsrv.nl
-           (AliExpress WebP -> JPEG 640x640 real) y la ENTREGA ya convertida.
-           Antes WhatsApp iba DIRECTO al conversor y ahí se podía atorar: wsrv.nl tiene
-           protección anti-bots (Cloudflare) que puede rechazar al rastreador de WhatsApp.
-           Además la URL queda limpia, sin signos &, y con cache de 24 h. */
-        /* [SHARE-IMG5 2026-11-21] El sufijo ?k=SI5 hace que la URL de la imagen sea NUEVA
-           para WhatsApp aunque la página ya se haya compartido antes: WhatsApp guarda en
-           memoria el resultado de cada URL que ya rastreó (imagen incluida); con el
-           sufijo, ninguna caché vieja puede tapar la imagen. El backend ignora ese
-           parámetro: sirve la misma imagen JPEG 640x640 igual de rápido. */
-        const imagen = ogEsc('https://bonu-backend.onrender.com/img-p/' + encodeURIComponent(String(p.id || req.params.id)) + '.jpg?k=SI5');
-        /* [SHARE-IMG 2026-11-19] el redirect lleva el id REAL del documento (p.id): así los enlaces
-           viejos compartidos con el id interno del vendedor aterrizan bien en la página del producto.
-           [SHARE-IMG3 2026-11-21] Además se quitaron 2 etiquetas que ROMPÍAN la vista previa:
-           1) <meta http-equiv="refresh">: el rastreador de WhatsApp/Facebook SIGUE ese refresh y
-              terminaba leyendo la página genérica de la tienda (que no tiene la imagen del producto).
-           2) og:url apuntaba a esa misma página genérica y el rastreador re-rastrea la "canónica".
-              Sin og:url, la vista previa usa los datos de ESTA página (los correctos).
-           Para las personas sigue igual: el JavaScript las manda a la página del producto. */
-        const url = SITE + '/producto/' + encodeURIComponent(String(p.id || req.params.id));
-        const metaPrecio = precio > 0 ? '\n        <meta property="product:price:amount" content="' + precio.toFixed(2) + '">\n        <meta property="product:price:currency" content="MXN">' : '';
-        res.set('Cache-Control', 'public, max-age=600');
-        res.send(`<!DOCTYPE html><html lang="es"><head><meta charset="UTF-8"><title>${nombre} | Bonü</title>
+        const productDoc = await firestore.collection('productos').doc(req.params.id).get();
+        
+        if (!productDoc.exists) return res.redirect('https://xn--bon-joa.com');
+        
+        const p = productDoc.data();
+        const imagen = p.imagenes?.[0] || 'https://xn--bon-joa.com/og-image.jpg';
+        const titulo = (p.nombre || 'Bonü Marketplace').replace(/"/g, '&quot;');
+        const descripcionRaw = p.descripcion?.substring(0, 160) || 'Compra en Bonü con cashback y envío gratis';
+        const descripcion = (p.precioFinal ? `$${p.precioFinal} MXN - ` : '') + descripcionRaw.replace(/"/g, '&quot;');
+        const url = `https://xn--bon-joa.com/producto/${req.params.id}`;
+        
+        res.set('Cache-Control', 'public, max-age=3600');
+        res.send(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>${titulo} | Bonü</title>
         <meta property="og:type" content="product">
-        <meta property="og:site_name" content="Bonü.com">
-        <meta property="og:locale" content="es_MX">
-        <meta property="og:title" content="${nombre}">
+        <meta property="og:title" content="${titulo}">
         <meta property="og:description" content="${descripcion}">
         <meta property="og:image" content="${imagen}">
-        <meta property="og:image:width" content="640">
-        <meta property="og:image:height" content="640">
-        <meta property="og:image:alt" content="${nombre}">${metaPrecio}
+        <meta property="og:url" content="${url}">
         <meta name="twitter:card" content="summary_large_image">
-        <meta name="twitter:title" content="${nombre}">
-        <meta name="twitter:description" content="${descripcion}">
-        <meta name="twitter:image" content="${imagen}">
-        </head><body><p>Abriendo el producto en Bonü…</p><script>window.location.replace(${JSON.stringify(url)});</script></body></html>`);
-    } catch (e) {
-        console.error('❌ Error og/producto:', e.message);
-        res.redirect('https://xn--bon-joa.com');
+        </head><body><p>Redirigiendo...</p><script>window.location.href="${url}";</script></body></html>`);
+    } catch { 
+        res.redirect('https://xn--bon-joa.com'); 
     }
 });
 /* [FIX-OG 2026-11-17] Alias /p/:id — los enlaces viejos compartidos antes del fix siguen teniendo vista previa */
 app.get('/p/:id', (req, res) => res.redirect(301, `/og/producto/${encodeURIComponent(req.params.id)}`));
-
-/* ========== [SHARE-IMG4 2026-11-21] IMAGEN DE PRODUCTO SERVIDA POR EL PROPIO BACKEND ========== *
- * WhatsApp ya llega bien a bonu-backend.onrender.com (leyó título y precio desde siempre).
- * Antes la imagen venía de un dominio ajeno (conversor) y podía ser rechazada por su
- * protección anti-bots. Ahora: WhatsApp pide la imagen AQUÍ, este backend la pide al
- * conversor (AliExpress WebP -> JPEG 640x640) y la entrega YA convertida.
- * Cache en memoria 6 h (respuesta casi instantánea) + cache para WhatsApp 24 h.
- * Si algo falla, entrega el logo de Bonü (JPEG, rápido, siempre disponible). */
-const _imgP = new Map(); /* id -> { buf, ts } */
-app.get('/img-p/:archivo', async (req, res) => {
-    const id = String(req.params.archivo || '').replace(/\.jpe?g$/i, '').substring(0, 150);
-    const LOGO = 'https://xn--bon-joa.com/og-image.jpg';
-    try {
-        const c = _imgP.get(id);
-        if (c && (Date.now() - c.ts) < 6 * 3600 * 1000) {
-            res.set('Content-Type', 'image/jpeg');
-            res.set('Cache-Control', 'public, max-age=86400');
-            return res.send(c.buf);
-        }
-        const p = await ogBuscarProducto(id);
-        const imgOg = p ? ogImagenProducto(p) : '';
-        const destino = /^https:\/\//i.test(imgOg) ? 'https://wsrv.nl/?url=' + encodeURIComponent(imgOg) + '&w=640&output=jpg&we' : LOGO;
-        const ctl = new AbortController();
-        const t = setTimeout(() => ctl.abort(), 15000);
-        const r = await fetch(destino, { signal: ctl.signal });
-        clearTimeout(t);
-        if (!r.ok) throw new Error('conversor HTTP ' + r.status);
-        const buf = Buffer.from(await r.arrayBuffer());
-        if (!buf.length || buf.length > 5 * 1024 * 1024) throw new Error('imagen con peso raro');
-        if (_imgP.size > 120) _imgP.delete(_imgP.keys().next().value);
-        _imgP.set(id, { buf, ts: Date.now() });
-        res.set('Content-Type', 'image/jpeg');
-        res.set('Cache-Control', 'public, max-age=86400');
-        return res.send(buf);
-    } catch (e) {
-        console.error('❌ img-p ' + id + ':', e.message);
-        return res.redirect(302, LOGO);
-    }
-});
 /* ========== ALIEXPRESS DROPSHIPPING (API REAL) ========== */
 const AE_KEY = process.env.ALIEXPRESS_APP_KEY || '';
 const AE_SECRET = process.env.ALIEXPRESS_APP_SECRET || '';
@@ -5499,15 +4741,4 @@ process.on('unhandledRejection', (reason) => {
 });
 /* ========== [AUTOREPARADOR BONU 2026-11-13] fin ========== */
 
-module.exports = { app, io, emitNewOrder, emitPaymentFailed, emitLowStock, emitNewVendor };/* ========== [AGENTE WHATSAPP BONU 2026-11-30] inicio ========== */
-/* El agente de ventas atiende tu WhatsApp (el que escanees en /agente-qr),
-   responde a los clientes, muestra productos con su precio BonüGift y te
-   avisa a tu 644 cuando alguien pide hablar contigo. Si este archivo o sus
-   librerías no estuvieran, el backend sigue funcionando normal. */
-try {
-    require('./agente-bonu.js')(app);
-    console.log('[AGENTE BONU] cargado — rutas /agente-qr y /agente-estado activas');
-} catch (e) {
-    console.log('[AGENTE BONU] no se pudo cargar (el backend sigue normal):', e && e.message ? e.message : e);
-}
-/* ========== [AGENTE WHATSAPP BONU 2026-11-30] fin ========== */
+module.exports = { app, io, emitNewOrder, emitPaymentFailed, emitLowStock, emitNewVendor };
