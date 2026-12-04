@@ -5388,7 +5388,11 @@ app.post('/api/img/subir', verificarAdmin, async (req, res) => {
     }
 });
 
-/* ========== [HOSTING-DEPLOY 2026-12-04-R2] PUBLICAR FRONTEND DIRECTO A FIREBASE HOSTING ========== */
+/* ========== [HOSTING-DEPLOY 2026-12-04-R3] PUBLICAR FRONTEND DIRECTO A FIREBASE HOSTING ========== */
+/* R3: arreglo del sitio — el API ya regresa el nombre del sitio como ruta larga
+   ("projects/PROYECTO/sites/ID") y el R2 armaba URLs malas (por eso daba 404 de
+   Google al crear la versión). Ahora SIEMPRE se toma el último tramo del nombre
+   como ID del sitio y se arman todas las URLs con ese ID. Sin otros cambios.
 /* Puerta nueva y AISLADA (no toca ninguna ruta existente del backend).
    Publica archivos de la tienda (index.html, bunito-voz/*, imagenes) en Firebase
    Hosting SIN consola de Firebase, SIN CLI y SIN credenciales nuevas: usa la misma
@@ -5429,8 +5433,13 @@ async function dhSitio(token) {
     const d = await r.json();
     const ss = d.sites || [];
     if (!ss.length) throw new Error('El proyecto no tiene sitios de hosting');
-    const sitio = ss.find(s => s.name === 'sites/' + DH_PID) || ss[0];
-    return sitio.name; /* ej. "sites/bonumktp" */
+    /* El API puede regresar el nombre como "sites/ID", "projects/PROYECTO/sites/ID"
+       o incluso con número de proyecto: SIEMPRE tomamos el último tramo como ID. */
+    const elegido = ss.find(s => String(s.name || '').split('/').pop() === DH_PID) || ss[0];
+    const siteId = String(elegido.name || '').split('/').pop();
+    if (!/^[A-Za-z0-9-]+$/.test(siteId)) throw new Error('Nombre de sitio no reconocido: ' + elegido.name);
+    console.log('[HOSTING-DEPLOY] sitio resuelto:', elegido.name, '→ siteId:', siteId);
+    return siteId; /* SOLO el id, ej. "bonumktp" */
 }
 
 /* Configuración de la tienda (misma que el firebase.json del repositorio) */
@@ -5476,11 +5485,10 @@ app.post('/admin-frontend-deploy', async (req, res) => {
         if (totalBytes > 8 * 1024 * 1024) return res.status(400).json({ success: false, error: 'Contenido demasiado grande (max 8MB)' });
 
         const token = await dhToken();
-        const sitio = await dhSitio(token);
-        const siteId = sitio.replace('sites/', '');
+        const siteId = await dhSitio(token);
 
         /* 1) crear version */
-        let r = await fetch(DH_HOSTING_API + '/projects/-/' + sitio + '/versions', {
+        let r = await fetch(DH_HOSTING_API + '/projects/' + DH_PID + '/sites/' + siteId + '/versions', {
             method: 'POST',
             headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
             body: JSON.stringify({ status: 'CREATED' })
@@ -5490,7 +5498,7 @@ app.post('/admin-frontend-deploy', async (req, res) => {
         const versionName = ver.name;
 
         /* 2) pedir hashes pendientes de subir (mapa { ruta: hash }, igual que firebase-tools) */
-        r = await fetch(DH_HOSTING_API + '/' + versionName + ':populateFiles', {
+        r = await fetch(DH_HOSTING_API + '/projects/' + DH_PID + '/sites/' + siteId + '/versions/' + versionName.split('/').pop() + ':populateFiles', {
             method: 'POST',
             headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
             body: JSON.stringify({ files: limpio.reduce((m, f) => { m[f.ruta] = f.hash; return m; }, {}) })
@@ -5517,7 +5525,7 @@ app.post('/admin-frontend-deploy', async (req, res) => {
             }
         }
         if (hasta === 'validar') {
-            return res.json({ success: true, modo: 'validar', sitio, version: versionName, archivos: limpio.map(f => ({ ruta: f.ruta, bytes: f.buf.length, hash: f.hash })) });
+            return res.json({ success: true, modo: 'validar', sitio: DH_PID + '/' + siteId, version: versionName, archivos: limpio.map(f => ({ ruta: f.ruta, bytes: f.buf.length, hash: f.hash })) });
         }
 
         /* 3) finalizar versión CON la configuración (rewrites/headers) y updateMask */
@@ -5530,14 +5538,15 @@ app.post('/admin-frontend-deploy', async (req, res) => {
         if (!r.ok) throw new Error('versions.patch HTTP ' + r.status + ' — ' + (await r.text()).slice(0, 300));
 
         /* 4) publicar en el canal LIVE (igual que firebase-tools) */
-        r = await fetch(DH_HOSTING_API + '/projects/' + DH_PID + '/sites/' + siteId + '/channels/live/releases?versionName=' + encodeURIComponent(versionName), {
+        const versionCanon = 'projects/' + DH_PID + '/sites/' + siteId + '/versions/' + versionName.split('/').pop();
+        r = await fetch(DH_HOSTING_API + '/projects/' + DH_PID + '/sites/' + siteId + '/channels/live/releases?versionName=' + encodeURIComponent(versionCanon), {
             method: 'POST',
             headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
             body: JSON.stringify({ message: mensaje })
         });
         if (!r.ok) throw new Error('releases.create HTTP ' + r.status + ' — ' + (await r.text()).slice(0, 300));
         const release = await r.json();
-        res.json({ success: true, modo: 'publicar', sitio, version: versionName, release: { name: release.name, type: release.type }, archivos: resultado });
+        res.json({ success: true, modo: 'publicar', sitio: DH_PID + '/' + siteId, version: versionName, release: { name: release.name, type: release.type }, archivos: resultado });
     } catch (e) {
         console.error('[HOSTING-DEPLOY] error:', e.message);
         res.status(500).json({ success: false, error: e.message });
@@ -5548,12 +5557,11 @@ app.get('/admin-frontend-despliegues', async (req, res) => {
     try {
         if (req.get('x-clave') !== DH_CLAVE && req.query.clave !== DH_CLAVE) return res.status(403).json({ success: false, error: 'Clave incorrecta' });
         const token = await dhToken();
-        const sitio = await dhSitio(token);
-        const siteId = sitio.replace('sites/', '');
+        const siteId = await dhSitio(token);
         const r = await fetch(DH_HOSTING_API + '/projects/' + DH_PID + '/sites/' + siteId + '/releases?pageSize=5', { headers: { 'Authorization': 'Bearer ' + token } });
         if (!r.ok) throw new Error('releases.list HTTP ' + r.status);
         const d = await r.json();
-        res.json({ success: true, sitio, releases: (d.releases || []).map(x => ({ name: x.name, version: (x.version && x.version.name) || '', type: x.type, mensaje: x.message, fecha: x.releaseTime || x.createTime })) });
+        res.json({ success: true, sitio: DH_PID + '/' + siteId, releases: (d.releases || []).map(x => ({ name: x.name, version: (x.version && x.version.name) || '', type: x.type, mensaje: x.message, fecha: x.releaseTime || x.createTime })) });
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
     }
