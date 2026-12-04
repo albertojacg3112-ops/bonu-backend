@@ -2641,7 +2641,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'SHARE-IMG5 2026-11-21',
+    version: 'HOSTING-DEPLOY 2026-12-04',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -5500,6 +5500,164 @@ process.on('unhandledRejection', (reason) => {
 /* ========== [AUTOREPARADOR BONU 2026-11-13] fin ========== */
 
 module.exports = { app, io, emitNewOrder, emitPaymentFailed, emitLowStock, emitNewVendor };/* ========== [AGENTE WHATSAPP BONU 2026-11-30] inicio ========== */
+/* ========== [HOSTING-DEPLOY 2026-12-04] PUBLICAR FRONTEND DIRECTO A FIREBASE HOSTING ========== */
+/* Puerta nueva y AISLADA (no toca ninguna ruta existente del backend).
+   Permite publicar archivos de la tienda (index.html, bunito-voz/*, imagenes, etc.)
+   en Firebase Hosting SIN consola de Firebase, SIN CLI y SIN credenciales nuevas:
+   usa la misma cuenta de servicio que ya usa este backend.
+   Protegida con la MISMA clave del agente: AGB-74K2-9013.
+   Uso:
+     POST /admin-frontend-deploy        headers: x-clave: AGB-74K2-9013
+     body: { files: [ { path: "/bunito-voz/voz-1.js", b64: "..." } ],
+             mensaje: "...", hasta: "publicar" }
+       hasta = "validar" | "finalizar" | "publicar"  (por defecto "publicar")
+     GET  /admin-frontend-despliegues?clave=AGB-74K2-9013   → ultimas 5 publicaciones
+*/
+const DEPLOY_CLAVE = 'AGB-74K2-9013';
+const HOSTING_API = 'https://firebasehosting.googleapis.com/v1beta1';
+
+async function dhToken() {
+    let cred = null;
+    try { cred = admin.app().options.credential; } catch (e) { cred = null; }
+    if (!cred || typeof cred.getAccessToken !== 'function') throw new Error('La credencial de Firebase no permite tokens de despliegue');
+    const t = await cred.getAccessToken();
+    if (!t || !t.access_token) throw new Error('No se pudo obtener el token de despliegue');
+    return t.access_token;
+}
+
+async function dhSitio(token) {
+    const pid = process.env.FIREBASE_PROJECT_ID || 'bonumktp';
+    const r = await fetch(HOSTING_API + '/projects/' + pid + '/sites', { headers: { 'Authorization': 'Bearer ' + token } });
+    if (!r.ok) throw new Error('No pude listar los sitios de hosting (HTTP ' + r.status + ')');
+    const d = await r.json();
+    const ss = d.sites || [];
+    if (!ss.length) throw new Error('El proyecto no tiene sitios de hosting');
+    const sitio = ss.find(s => s.name === 'sites/' + pid) || ss[0];
+    return sitio.name; /* ej. "sites/bonumktp" */
+}
+
+app.post('/admin-frontend-deploy', async (req, res) => {
+    try {
+        const claveOk = (req.get('x-clave') === DEPLOY_CLAVE) || ((req.body || {}).clave === DEPLOY_CLAVE);
+        if (!claveOk) return res.status(403).json({ success: false, error: 'Clave incorrecta' });
+        let firebaseListo = true;
+        try { admin.app(); } catch (e) { firebaseListo = false; }
+        if (!firebaseListo) return res.status(500).json({ success: false, error: 'Firebase no inicializado en este servidor' });
+
+        const files = (req.body || {}).files || [];
+        const hasta = (req.body || {}).hasta || 'publicar';
+        const mensaje = String((req.body || {}).mensaje || 'Actualizacion de la tienda').slice(0, 200);
+        if (!Array.isArray(files) || !files.length) return res.status(400).json({ success: false, error: 'Falta files[]' });
+        if (files.length > 40) return res.status(400).json({ success: false, error: 'Demasiados archivos (max 40)' });
+
+        const limpio = [];
+        let totalBytes = 0;
+        for (const f of files) {
+            const ruta = String((f || {}).path || '');
+            if (!/^\/[A-Za-z0-9._\/-]+$/.test(ruta) || ruta.indexOf('..') >= 0) return res.status(400).json({ success: false, error: 'Ruta invalida: ' + ruta });
+            let buf = null;
+            try { buf = Buffer.from(String((f || {}).b64 || ''), 'base64'); } catch (e) { buf = null; }
+            if (!buf || !buf.length) return res.status(400).json({ success: false, error: 'Archivo vacio o b64 invalido: ' + ruta });
+            totalBytes += buf.length;
+            limpio.push({ ruta, buf, hash: crypto.createHash('sha256').update(buf).digest('hex') });
+        }
+        if (totalBytes > 8 * 1024 * 1024) return res.status(400).json({ success: false, error: 'Contenido demasiado grande (max 8MB)' });
+
+        const token = await dhToken();
+        const sitio = await dhSitio(token);
+
+        /* 1) crear version */
+        let r = await fetch(HOSTING_API + '/projects/-/' + sitio + '/versions', {
+            method: 'POST',
+            headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ status: 'CREATED' })
+        });
+        if (!r.ok) throw new Error('versions.create HTTP ' + r.status + ' — ' + (await r.text()).slice(0, 300));
+        const ver = await r.json();
+        const versionName = ver.name;
+
+        /* 2) pedir hashes pendientes de subir */
+        r = await fetch(HOSTING_API + '/' + versionName + ':populateFiles', {
+            method: 'POST',
+            headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ files: limpio.map(f => ({ path: f.ruta, hash1: f.hash })) })
+        });
+        if (!r.ok) throw new Error('populateFiles HTTP ' + r.status + ' — ' + (await r.text()).slice(0, 300));
+        const pop = await r.json();
+        const uploadUrl = pop.uploadUrl;
+        const necesarios = (pop.uploadRequiredHashes || []).map(h => (typeof h === 'string' ? h : (h.hash || '')));
+
+        const resultado = [];
+        if (hasta !== 'validar' && uploadUrl) {
+            for (const f of limpio) {
+                if (necesarios.indexOf(f.hash) < 0) {
+                    resultado.push({ ruta: f.ruta, hash: f.hash, subido: false, nota: 'ya estaba en el servidor' });
+                    continue;
+                }
+                const ru = await fetch(uploadUrl + '/' + f.hash, {
+                    method: 'POST',
+                    headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/octet-stream' },
+                    body: f.buf
+                });
+                if (!ru.ok) throw new Error('upload ' + f.ruta + ' HTTP ' + ru.status + ' — ' + (await ru.text()).slice(0, 200));
+                resultado.push({ ruta: f.ruta, hash: f.hash, subido: true, bytes: f.buf.length });
+            }
+        }
+        if (hasta === 'validar') {
+            return res.json({ success: true, modo: 'validar', sitio, version: versionName, archivos: limpio.map(f => ({ ruta: f.ruta, bytes: f.buf.length, hash: f.hash })) });
+        }
+
+        /* 3) finalizar version */
+        r = await fetch(HOSTING_API + '/' + versionName, {
+            method: 'PATCH',
+            headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ status: 'FINALIZED' })
+        });
+        if (!r.ok) throw new Error('versions.patch HTTP ' + r.status + ' — ' + (await r.text()).slice(0, 300));
+        const verFin = await r.json();
+
+        if (hasta === 'finalizar') {
+            return res.json({ success: true, modo: 'finalizar', sitio, version: versionName, finalizada: verFin.status === 'FINALIZED', archivos: resultado });
+        }
+
+        /* 4) publicar (release) con reintentos de formato automaticos */
+        let release = null, releaseErr = '';
+        for (const cuerpo of [
+            { type: 'PERMANENT', version: versionName, message: mensaje },
+            { type: 'PERMANENT', versionName: versionName, message: mensaje },
+            { message: mensaje }
+        ]) {
+            const rr = await fetch(HOSTING_API + '/projects/-/' + sitio + '/releases', {
+                method: 'POST',
+                headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },
+                body: JSON.stringify(cuerpo)
+            });
+            if (rr.ok) { release = await rr.json(); break; }
+            releaseErr = 'HTTP ' + rr.status + ' — ' + (await rr.text()).slice(0, 300);
+        }
+        if (!release) throw new Error('releases.create fallo: ' + releaseErr);
+        res.json({ success: true, modo: 'publicar', sitio, version: versionName, release, archivos: resultado });
+    } catch (e) {
+        console.error('[HOSTING-DEPLOY] error:', e.message);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/admin-frontend-despliegues', async (req, res) => {
+    try {
+        if (req.get('x-clave') !== DEPLOY_CLAVE && req.query.clave !== DEPLOY_CLAVE) return res.status(403).json({ success: false, error: 'Clave incorrecta' });
+        const token = await dhToken();
+        const sitio = await dhSitio(token);
+        const r = await fetch(HOSTING_API + '/projects/-/' + sitio + '/releases?pageSize=5', { headers: { 'Authorization': 'Bearer ' + token } });
+        if (!r.ok) throw new Error('releases.list HTTP ' + r.status);
+        const d = await r.json();
+        res.json({ success: true, sitio, releases: (d.releases || []).map(x => ({ name: x.name, version: (x.version || ''), type: x.type, mensaje: x.message, fecha: x.releaseTime || x.createTime })) });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+/* ========== FIN [HOSTING-DEPLOY 2026-12-04] ========== */
+
 /* El agente de ventas atiende tu WhatsApp (el que escanees en /agente-qr),
    responde a los clientes, muestra productos con su precio BonüGift y te
    avisa a tu 644 cuando alguien pide hablar contigo. Si este archivo o sus
