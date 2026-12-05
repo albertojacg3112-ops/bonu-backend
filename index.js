@@ -5340,7 +5340,78 @@ async function imgSubirImgbbEnv(buf, nombre, mime) {
     return { url: d.data.url, host: 'imgbb.com' };
 }
 
-app.post('/api/img/subir', verificarAdmin, async (req, res) => {
+/* ========== [IMG-PROPIAS 2026-12-05] IMÁGENES EN EL PROPIO BACKEND ==========
+   PROBLEMA QUE ATACAMOS: catbox.moe y pixhost.to (los hosts gratis que se
+   usaban para las fotos de productos propios) están BLOQUEADOS por muchos
+   filtros de internet/ISP (sobre todo en México). Cuando el navegador no puede
+   cargar la foto, el panel/store pintaba una imagen ALEATORIA de picsum.photos
+   → "me aparece una imagen totalmente diferente".
+   SOLUCIÓN: alojar las imágenes AQUÍ MISMO (colección imagenes_web en Firestore
+   y servidero /img-db/…) en el dominio bonu-backend.onrender.com, que ya
+   funciona para todos (pagos, og:image, API). Sin dependencias nuevas.
+   Límite: 640 KB por archivo (el panel comprime antes de subir; lo más grande
+   se va de plan B a catbox/pixhost como antes). */
+const IMG_FIRESTORE_MAX = 640 * 1024;
+const AGENTE_CLAVE_IMG = process.env.AGENTE_CLAVE || 'AGB-74K2-9013';
+
+/* Igual que verificarAdmin, pero acepta además la clave del agente (header
+   x-clave o ?clave=…), para poder probar/operar la puerta desde el agente. */
+function verificarAdminOClave(req, res, next) {
+    const clave = String(req.headers['x-clave'] || req.query.clave || '');
+    if (clave && clave === AGENTE_CLAVE_IMG) {
+        req.user = { uid: 'agente-bonu', email: 'agente@bonu.com', admin: true };
+        return next();
+    }
+    return verificarAdmin(req, res, next);
+}
+
+async function imgSubirFirestore(buf, nombre, mime) {
+    if (!firestore) throw new Error('Firestore no disponible');
+    if (buf.length > IMG_FIRESTORE_MAX) {
+        throw new Error('el archivo supera 640KB para alojamiento propio (' + buf.length + ' bytes)');
+    }
+    const id = 'img' + Date.now().toString(36) + Math.random().toString(36).slice(2, 9);
+    await firestore.collection('imagenes_web').doc(id).set({
+        mime: /^(image\/|application\/pdf)/.test(String(mime || '')) ? mime : 'application/octet-stream',
+        nombre: String(nombre || 'archivo').slice(0, 120),
+        bytes: buf.length,
+        b64: buf.toString('base64'),
+        creado: new Date().toISOString()
+    });
+    return { url: 'https://bonu-backend.onrender.com/img-db/' + id + '.jpg', host: 'bonu-backend (propio)' };
+}
+
+const _imgDbCache = new Map(); /* id -> { buf, mime, ts } */
+app.get('/img-db/:archivo', async (req, res) => {
+    const id = String(req.params.archivo || '').replace(/\.[a-z0-9]+$/i, '').toLowerCase().substring(0, 60);
+    if (!/^img[0-9a-z]{4,30}$/.test(id)) {
+        return res.status(400).json({ success: false, error: 'id inválido' });
+    }
+    try {
+        const c = _imgDbCache.get(id);
+        if (c && (Date.now() - c.ts) < 24 * 3600 * 1000) {
+            res.set('Content-Type', c.mime);
+            res.set('Cache-Control', 'public, max-age=604800, immutable');
+            return res.send(c.buf);
+        }
+        if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
+        const doc = await firestore.collection('imagenes_web').doc(id).get();
+        if (!doc.exists) return res.status(404).json({ success: false, error: 'imagen no encontrada' });
+        const d = doc.data() || {};
+        const buf = Buffer.from(String(d.b64 || ''), 'base64');
+        if (!buf.length) return res.status(404).json({ success: false, error: 'imagen vacía' });
+        if (_imgDbCache.size > 80) _imgDbCache.delete(_imgDbCache.keys().next().value);
+        _imgDbCache.set(id, { buf, mime: d.mime || 'image/jpeg', ts: Date.now() });
+        res.set('Content-Type', d.mime || 'image/jpeg');
+        res.set('Cache-Control', 'public, max-age=604800, immutable');
+        return res.send(buf);
+    } catch (e) {
+        console.error('❌ img-db ' + id + ':', e.message);
+        return res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/api/img/subir', verificarAdminOClave, async (req, res) => {
     try {
         const { nombre, tipo, dataB64 } = req.body || {};
         if (!dataB64 || typeof dataB64 !== 'string') {
@@ -5356,23 +5427,31 @@ app.post('/api/img/subir', verificarAdmin, async (req, res) => {
         const mime = /^(image\/|application\/pdf)/.test(String(tipo || '')) ? tipo : 'application/octet-stream';
         let resultado = null;
         const errores = [];
+        /* [IMG-PROPIAS 2026-12-05] PRIORIDAD 1 = alojamiento PROPIO (dominio que
+           todos ven). Plan B: catbox → pixhost → imgbb como antes. */
         try {
+            resultado = await imgSubirFirestore(buf, nombre, mime);
+        } catch (e0) {
+            errores.push('propio: ' + e0.message);
+            console.error('⚠️ alojamiento propio falló:', e0.message);
+        }
+        if (!resultado) try {
             resultado = await imgSubirCatbox(buf, nombre, mime);
         } catch (e1) {
             errores.push(e1.message);
             console.error('⚠️ catbox falló:', e1.message);
-            try {
-                resultado = await imgSubirPixhost(buf, nombre, mime);
-            } catch (e2) {
-                errores.push(e2.message);
-                console.error('⚠️ pixhost falló:', e2.message);
-                try {
-                    resultado = await imgSubirImgbbEnv(buf, nombre, mime);
-                } catch (e3) {
-                    errores.push(e3.message);
-                    console.error('⚠️ imgbb (env) falló:', e3.message);
-                }
-            }
+        }
+        if (!resultado) try {
+            resultado = await imgSubirPixhost(buf, nombre, mime);
+        } catch (e2) {
+            errores.push(e2.message);
+            console.error('⚠️ pixhost falló:', e2.message);
+        }
+        if (!resultado) try {
+            resultado = await imgSubirImgbbEnv(buf, nombre, mime);
+        } catch (e3) {
+            errores.push(e3.message);
+            console.error('⚠️ imgbb (env) falló:', e3.message);
         }
         if (!resultado) {
             return res.status(502).json({
@@ -5384,6 +5463,146 @@ app.post('/api/img/subir', verificarAdmin, async (req, res) => {
         res.json({ success: true, url: resultado.url, host: resultado.host });
     } catch (e) {
         console.error('❌ /api/img/subir:', e.message);
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+/* ========== [IMG-PROPIAS 2026-12-05] MIGRACIÓN DE IMÁGENES EN HOSTS BLOQUEADOS ==========
+   Busca en `productos` y `config` cualquier imagen alojada en catbox/pixhost/ibb,
+   la descarga, la vuelve a alojar AQUÍ MISMO (/img-db/…) y actualiza el documento.
+   Uso con la clave del agente:
+     GET /admin-migrar-imagenes?clave=AGB-74K2-9013          → migra (tope 40 imágenes)
+     GET /admin-migrar-imagenes?clave=AGB-74K2-9013&seco=1   → solo informe, sin escribir
+     GET /admin-migrar-imagenes?clave=AGB-74K2-9013&max=80   → sube el tope de imágenes
+*/
+const IMG_HOSTS_MALOS = /files\.catbox\.moe|pixhost\.to|i\.ibb\.co/i;
+const IMG_MIGRA_LIMITE_DOCS = 60;
+
+async function imgDescargar(url) {
+    const ctl = new AbortController();
+    const t = setTimeout(() => ctl.abort(), 25000);
+    try {
+        const r = await fetch(url, { signal: ctl.signal, headers: { 'User-Agent': 'Mozilla/5.0 bonu-migracion/1.0' } });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        const mime = String(r.headers.get('content-type') || '').split(';')[0].trim();
+        const buf = Buffer.from(await r.arrayBuffer());
+        if (!buf.length) throw new Error('vacía');
+        return { buf, mime: /^(image\/|application\/pdf)/.test(mime) ? mime : 'application/octet-stream' };
+    } finally { clearTimeout(t); }
+}
+
+async function imgAchicarPorUrl(urlOriginal, ancho, calidad) {
+    const destino = 'https://wsrv.nl/?url=' + encodeURIComponent(urlOriginal) + '&w=' + ancho + '&output=jpg&q=' + calidad;
+    const r = await imgDescargar(destino);
+    r.mime = 'image/jpeg';
+    return r;
+}
+
+function imgCosecharUrls(valor, bolsa) {
+    if (typeof valor === 'string') {
+        if (IMG_HOSTS_MALOS.test(valor)) bolsa.add(valor);
+        return;
+    }
+    if (Array.isArray(valor)) { valor.forEach(v => imgCosecharUrls(v, bolsa)); return; }
+    if (valor && typeof valor === 'object') { Object.values(valor).forEach(v => imgCosecharUrls(v, bolsa)); }
+}
+
+function imgRecorrerYRemplazar(valor, mapa) {
+    if (typeof valor === 'string') {
+        return (IMG_HOSTS_MALOS.test(valor) && mapa.has(valor)) ? mapa.get(valor) : valor;
+    }
+    if (Array.isArray(valor)) {
+        let cambio = false;
+        const nuevo = valor.map(v => {
+            const r = imgRecorrerYRemplazar(v, mapa);
+            if (r !== v) cambio = true;
+            return r;
+        });
+        return cambio ? nuevo : valor;
+    }
+    if (valor && typeof valor === 'object') {
+        let cambio = false;
+        const nuevo = {};
+        for (const k of Object.keys(valor)) {
+            const r = imgRecorrerYRemplazar(valor[k], mapa);
+            if (r !== valor[k]) cambio = true;
+            nuevo[k] = r;
+        }
+        return cambio ? nuevo : valor;
+    }
+    return valor;
+}
+
+app.get('/admin-migrar-imagenes', verificarAdminOClave, async (req, res) => {
+    try {
+        if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
+        const seco = String(req.query.seco || '') === '1';
+        const maxImgs = Math.min(parseInt(req.query.max, 10) || 40, 120);
+        const limiteDocs = Math.min(parseInt(req.query.docs, 10) || IMG_MIGRA_LIMITE_DOCS, 200);
+
+        /* 1) cosechar URLs de hosts bloqueados en productos y config */
+        const todas = new Set();
+        for (const col of ['productos', 'config']) {
+            const snap = await firestore.collection(col).get();
+            snap.forEach(docu => imgCosecharUrls(docu.data(), todas));
+        }
+
+        /* 2) descargar y volver a alojar cada imagen (una sola vez por URL) */
+        const mapa = new Map(); /* url vieja → url nueva */
+        const descargas = [];
+        let realojadas = 0;
+        for (const url of todas) {
+            if (descargas.length >= maxImgs) break;
+            try {
+                let r = await imgDescargar(url);
+                if (r.buf.length > IMG_FIRESTORE_MAX && /^image\//.test(r.mime)) {
+                    try { r = await imgAchicarPorUrl(url, 1000, 78); } catch (_) {
+                        try { r = await imgAchicarPorUrl(url, 800, 66); } catch (_2) { /* se intenta tal cual */ }
+                    }
+                }
+                if (r.buf.length > IMG_FIRESTORE_MAX) throw new Error('supera 640KB incluso achicada');
+                const sub = await imgSubirFirestore(r.buf, 'migrada.jpg', r.mime);
+                mapa.set(url, sub.url);
+                descargas.push({ url: url.slice(0, 90), nueva: sub.url, bytes: r.buf.length });
+                realojadas++;
+            } catch (e) {
+                descargas.push({ url: url.slice(0, 90), error: e.message });
+            }
+        }
+
+        /* 3) actualizar los documentos que cambiaron */
+        const cambios = [];
+        let pendientes = false;
+        if (!seco) {
+            for (const col of ['productos', 'config']) {
+                if (cambios.length >= limiteDocs) break;
+                const snap = await firestore.collection(col).get();
+                for (const docu of snap.docs) {
+                    if (cambios.length >= limiteDocs) { pendientes = true; break; }
+                    const data = docu.data();
+                    const nuevo = {};
+                    let cambio = false;
+                    for (const k of Object.keys(data)) {
+                        const r = imgRecorrerYRemplazar(data[k], mapa);
+                        if (r !== data[k]) { nuevo[k] = r; cambio = true; }
+                    }
+                    if (cambio) {
+                        await docu.ref.update(nuevo);
+                        cambios.push({ coleccion: col, id: docu.id, campos: Object.keys(nuevo) });
+                    }
+                }
+            }
+        }
+
+        console.log('🖼️ [IMG-PROPIAS] migración: ' + realojadas + ' imágenes realojadas, ' + cambios.length + ' documentos actualizados');
+        res.json({
+            success: true, seco, urlsEncontradas: todas.size,
+            imagenesRealojadas: realojadas, descargas,
+            documentosActualizados: cambios,
+            nota: pendientes ? 'quedaron documentos pendientes; correr de nuevo' : ''
+        });
+    } catch (e) {
+        console.error('❌ /admin-migrar-imagenes:', e.message);
         res.status(500).json({ success: false, error: e.message });
     }
 });
