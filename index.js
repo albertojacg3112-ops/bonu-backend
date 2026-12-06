@@ -1782,10 +1782,18 @@ app.post('/admin-cj-config', verificarAdminOClave, async (req, res) => {
     const apiKey = String((req.body || {}).apiKey || '').trim();
     if (!apiKey || apiKey.length < 10) return res.status(400).json({ success: false, error: 'apiKey requerida' });
     if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
-    await firestore.collection('config').doc('cj_config').set({ apiKey, actualizado: new Date().toISOString() }, { merge: true });
+    const tasaIn = parseFloat((req.body || {}).tasaUsdMxn); /* [CJ-TASA 2026-12-06] tipo de cambio USD→MXN ajustable */
+    const tasaAutoIn = (req.body || {}).tasaAuto; /* [DOLAR-MIN20 2026-12-06] true = usar dólar real de internet con la regla mínimo-$20/cierre-arriba; false = volver al modo manual */
+    await firestore.collection('config').doc('cj_config').set({
+        apiKey,
+        ...(isFinite(tasaIn) && tasaIn > 1 && tasaIn < 100 ? { tasaUsdMxn: tasaIn } : {}),
+        ...(tasaAutoIn === true ? { tasaAuto: true } : (tasaAutoIn === false ? { tasaAuto: admin.firestore.FieldValue.delete() } : {})),
+        actualizado: new Date().toISOString()
+    }, { merge: true });
     cjAccessToken = null;
     cjApiKeyCache = '';
     cjApiKeyCacheExpira = 0;
+    cjTasaCache = { valor: 0, expira: 0 };
     let tokenOk = false;
     try { tokenOk = !!(await getCJToken()); } catch (e) { tokenOk = false; }
     res.json({ success: true, tokenOk });
@@ -1807,7 +1815,8 @@ app.get('/admin-cj-estado', verificarAdminOClave, async (req, res) => {
     } catch (e) {}
     let mapeo = {};
     try { const md = await firestore.collection('config').doc('cj_mapeo_estado').get(); mapeo = md.data() || {}; } catch (e) {}
-    res.json({ success: true, ...cx, total, mapeados, sinSku, pendientes, mapeo, autoActivo: true });
+    const tasaAplicada = await cjTasaUsdMxn().catch(() => 20);
+    res.json({ success: true, ...cx, total, mapeados, sinSku, pendientes, mapeo, autoActivo: true, tasaUsdMxn: tasaAplicada, tasaFuente: cjTasaCache.fuente || '' });
 });
 
 app.post('/admin-cj-mapear', verificarAdminOClave, async (req, res) => {
@@ -2973,6 +2982,66 @@ async function cjApiKeyDesdeConfig() {
     } catch (e) { return ''; }
 }
 
+/* [DOLAR-MIN20 2026-12-06] Conversión USD→MXN para las importaciones de CJ.
+   REGLA DE BONÜ (la misma que manejan CJ y AliExpress según Alberto):
+   · El dólar NUNCA baja de $20 MXN (evita faltantes al cobrar al cliente y pagar al proveedor).
+   · Si el dólar real pasa de $20, se cierra al peso inmediato hacia arriba
+     (ej. $21.50 → $22, $20.10 → $21, $22.00 → $22).
+   Orden de fuentes: 1) valor manual tasaUsdMxn en config/cj_config (si existe y tasaAuto no
+   está activo); 2) dólar real de internet (open.er-api.com, respaldo frankfurter.dev);
+   3) piso final $20. El resultado SIEMPRE pasa por la regla. Cache 1 h (10 min si falló internet). */
+let cjTasaCache = { valor: 0, fuente: '', expira: 0 };
+
+function cjReglaDolar(t) {
+    const v = parseFloat(t);
+    if (!isFinite(v) || v <= 1) return 20;
+    return Math.max(20, Math.ceil(Math.round(v * 100) / 100)); /* mínimo $20 + cierre al peso inmediato hacia arriba */
+}
+
+async function cjTasaViva() {
+    try {
+        const ctl = new AbortController();
+        const t1 = setTimeout(() => ctl.abort(), 6000);
+        const r = await fetch('https://open.er-api.com/v6/latest/USD', { signal: ctl.signal });
+        clearTimeout(t1);
+        const d = await r.json();
+        const m = parseFloat((d.rates || {}).MXN);
+        if (isFinite(m) && m > 5 && m < 60) return m;
+    } catch (e) {}
+    try {
+        const ctl2 = new AbortController();
+        const t2 = setTimeout(() => ctl2.abort(), 6000);
+        const r2 = await fetch('https://api.frankfurter.dev/v1/latest?base=USD&symbols=MXN', { signal: ctl2.signal });
+        clearTimeout(t2);
+        const d2 = await r2.json();
+        const m2 = parseFloat((d2.rates || {}).MXN);
+        if (isFinite(m2) && m2 > 5 && m2 < 60) return m2;
+    } catch (e) {}
+    return 0;
+}
+
+async function cjTasaUsdMxn() {
+    if (cjTasaCache.valor && Date.now() < cjTasaCache.expira) return cjTasaCache.valor;
+    let bruto = 0, fuente = 'piso $20 (internet falló)';
+    let manual = false;
+    if (firestore) {
+        try {
+            const doc = await firestore.collection('config').doc('cj_config').get();
+            const cfg = doc.data() || {};
+            const t = parseFloat(cfg.tasaUsdMxn);
+            if (cfg.tasaAuto !== true && isFinite(t) && t > 1 && t < 100) { bruto = t; fuente = 'manual (config)'; manual = true; }
+        } catch (e) {}
+    }
+    if (!manual) {
+        const viva = await cjTasaViva();
+        if (viva) { bruto = viva; fuente = 'internet (dólar real de hoy)'; }
+    }
+    const final = cjReglaDolar(bruto);
+    cjTasaCache = { valor: final, fuente, expira: Date.now() + (bruto ? 60 : 10) * 60 * 1000 };
+    console.log(`💱 [DOLAR-MIN20] dólar aplicado: $${final} MXN (fuente: ${fuente}; real: ${bruto || 'n/d'})`);
+    return final;
+}
+
 async function getCJToken() {
     const clave = (CJ_API_KEY || '').trim() || await cjApiKeyDesdeConfig();
     if (!clave) throw new Error('CJ_API_KEY no configurada');
@@ -3178,8 +3247,8 @@ async function cjEstadoConexion() {
 app.get('/api/cj/product/:sku', verificarAdmin, async (req, res) => {
     const { sku } = req.params;
     
-    if (!CJ_API_KEY) {
-        return res.status(500).json({ success: false, error: 'CJ_API_KEY no configurada' });
+    if (!CJ_API_KEY && !firestore) {
+        return res.status(500).json({ success: false, error: 'Llave de CJ no configurada' });
     }
     
     try {
@@ -3199,16 +3268,75 @@ app.get('/api/cj/product/:sku', verificarAdmin, async (req, res) => {
         
         const product = searchData.data.list[0];
         
+        /* [CJ-TASA 2026-12-06][DOLAR-MIN20 2026-12-06] los precios de CJ vienen en USD; se convierten
+           a MXN para el formulario con la regla de Alberto: dólar mínimo $20 y cierre al peso
+           inmediato hacia arriba (la conversión sirve para el precio base Y para todas las variantes) */
+        const tasa = await cjTasaUsdMxn();
+        const aMxn = usd => Math.round((parseFloat(usd) || 0) * tasa * 100) / 100;
+        
+        /* [CJ-VARIANTES 2026-12-06] variantes reales del producto (color/talla/etc.) con su precio
+           ya convertido a MXN, en el MISMO formato que AliExpress para que el formulario las
+           autollene igual (chips + versiones con precio propio). */
+        let variantes = [];
+        try {
+            if (product.pid) {
+                const qRes = await fetch(`${CJ_API_URL}/product/query?pid=${encodeURIComponent(product.pid)}`, { headers: { 'CJ-Access-Token': token } });
+                const qData = await qRes.json();
+                const vs = ((qData.data || {}).variants || []);
+                const nombresProps = String((qData.data || {}).variantKeys || '').split(',').map(s => s.trim()).filter(Boolean);
+                variantes = vs
+                    .filter(v => v && parseFloat(v.variantSellPrice) > 0 && v.variantKey && v.variantKey !== 'A')
+                    .slice(0, 60)
+                    .map(v => {
+                        const partes = String(v.variantKey || '').split('/').map(s => s.trim()).filter(Boolean);
+                        let atributos = partes.map((val, i) => `${nombresProps[i] || 'Opción ' + (i + 1)}: ${val}`);
+                        if (!atributos.length) atributos = ['Versión: ' + (v.variantSku || v.vid || '')];
+                        return {
+                            atributos,
+                            precio: aMxn(v.variantSellPrice),
+                            moneda: 'MXN',
+                            vid: String(v.vid || ''),
+                            sku: String(v.variantSku || ''),
+                            imagen: String(v.variantImage || v.image || '').trim()
+                        };
+                    });
+            }
+        } catch (eV) { console.warn('CJ preview variantes:', eV.message); }
+        
+        const precioMxn = aMxn(product.sellingPrice);
+        const costoMxn = aMxn(product.costPrice);
+        
+        /* [SAGA4-CJ 2026-12-06] precio de venta sugerido con el margen/cashback configurados (igual que AliExpress) */
+        let preciosSugeridos = null;
+        try {
+            await cargarConfigPrecios();
+            const sugerido = calcularPrecioVenta({ costo: precioMxn, margen: configPrecios.margenDefault, cashback: configPrecios.cashbackDefault });
+            preciosSugeridos = {
+                margenUsado: configPrecios.margenDefault,
+                cashbackUsado: configPrecios.cashbackDefault,
+                descMayoreo6: configPrecios.descMayoreo6,
+                precioUnitario: sugerido.precioFinal,
+                precio6: sugerido.precio6,
+                gananciaRealPorPieza: sugerido.gananciaRealPorPieza,
+                tablaMargenes: tablaPreciosPorMargen({ costo: precioMxn, cashback: configPrecios.cashbackDefault })
+            };
+        } catch (eS) { console.warn('CJ preview preciosSugeridos:', eS.message); }
+        
         res.json({ 
             success: true, 
             product: {
                 name: product.productNameEn || product.productName || `Producto ${sku}`,
                 description: product.productDescription || '',
-                price: parseFloat(product.sellingPrice) || 0,
-                cost: parseFloat(product.costPrice) || 0,
+                price: precioMxn,
+                cost: costoMxn,
                 images: product.productImage ? [product.productImage] : [],
-                sku: product.productSku || sku
-            }
+                sku: product.productSku || sku,
+                pid: product.pid || '',
+                variantes
+            },
+            preciosSugeridos,
+            tasaUsdMxn: tasa,
+            tasaFuente: cjTasaCache.fuente || ''
         });
     } catch (error) {
         console.error('Error CJ product:', error);
