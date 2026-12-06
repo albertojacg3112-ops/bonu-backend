@@ -1727,7 +1727,7 @@ async function cjMapearTodoFondo() {
     try {
         const snap = await firestore.collection('productos').where('proveedor', '==', 'CJ Dropshipping').get();
         const prods = [];
-        snap.forEach(d => { const v = d.data() || {}; prods.push({ id: d.id, sku: String(v.sku || '').trim() }); });
+        snap.forEach(d => { const v = d.data() || {}; prods.push({ id: d.id, sku: String(v.sku || v.cjSku || '').trim() }); }); /* [CJ-SKU-FIX 2026-12-06] también lee cjSku (importaciones viejas lo guardaron ahí) */
         await estadoRef.set({ enCurso: true, total: prods.length, ok: 0, fallo: 0, actualizado: new Date().toISOString() }, { merge: true });
         let ok = 0, fallo = 0;
         for (const p of prods) {
@@ -1856,7 +1856,7 @@ app.get('/admin-cj-pendientes', verificarAdminOClave, async (req, res) => {
         snap.forEach(d => {
             const v = d.data() || {};
             if (!v.cjVidDefault) {
-                out.push({ id: d.id, nombre: String(v.nombre || '').slice(0, 90), sku: String(v.sku || ''), mapeo: v.cjMapeo || 'pendiente' });
+                out.push({ id: d.id, nombre: String(v.nombre || '').slice(0, 90), sku: String(v.sku || v.cjSku || ''), mapeo: v.cjMapeo || 'pendiente' }); /* [CJ-SKU-FIX 2026-12-06] */
             }
         });
     } catch (e) {}
