@@ -1191,6 +1191,7 @@ app.post('/api/checkout', checkoutLimiter, async (req, res) => {
         customerEmail, 
         customerName, 
         shippingAddress,
+        shippingDetalles = null,
         rfc = '',
         razonSocial = '',
         regimenFiscal = '',
@@ -1377,6 +1378,7 @@ app.post('/api/checkout', checkoutLimiter, async (req, res) => {
         customerEmail: safeCustomerEmail,
         customerName: safeCustomerName,
         shippingAddress: typeof shippingAddress === 'string' ? { direccion: shippingAddress } : shippingAddress,
+        shippingDetalles: (shippingDetalles && typeof shippingDetalles === 'object') ? shippingDetalles : null,
         validatedItems,
         subtotal,
         descuento,
@@ -1432,6 +1434,14 @@ let finalizarOrden = async (checkoutToken, paymentMethod, paymentId, payerEmail 
         return { alreadyProcessed: true, orderId: processedDoc.data().orderId };
     }
     
+    /* [CJ-AUTO 2026-12-06] Costo proveedor por ítem: SOLO si el producto trae precioProveedor real
+       (menor al precio de venta). Sirve para el desglose de ganancia del pedido. */
+    const costoProveedores = Math.round((data.validatedItems || []).reduce((s, i) => {
+        const pp = parseFloat(i.precioProveedor) || 0;
+        return s + ((pp > 0 && pp < (i.precioReal || 0)) ? pp * (i.cantidad || 1) : 0);
+    }, 0) * 100) / 100;
+    const gananciaEstimada = Math.round(((data.total || 0) - costoProveedores) * 100) / 100;
+    
     const orderId = `ORD-${Date.now()}`;
     const orderData = {
         id: orderId,
@@ -1442,10 +1452,14 @@ let finalizarOrden = async (checkoutToken, paymentMethod, paymentId, payerEmail 
             nombre: i.nombre,
             cantidad: i.cantidad,
             precio: i.precioReal,
-            proveedor: i.proveedor
+            proveedor: i.proveedor,
+            costoProveedor: ((parseFloat(i.precioProveedor) || 0) > 0 && (parseFloat(i.precioProveedor) || 0) < (i.precioReal || 0)) ? parseFloat(i.precioProveedor) : null
         })),
         direccion: data.shippingAddress || {},
+        direccionDetalles: (shippingDetalles && typeof shippingDetalles === 'object') ? shippingDetalles : null,
         total: data.total,
+        costoProveedores,
+        gananciaEstimada,
         pasarela: paymentMethod,
         estado: 'pagado',
         fecha: new Date().toISOString(),
@@ -1567,6 +1581,11 @@ let finalizarOrden = async (checkoutToken, paymentMethod, paymentId, payerEmail 
         const listaArt = itemsVenta.slice(0, 5).map(it => '• ' + waSanitizar(it.nombre || it.id, 42) + (Number(it.cantidad) > 1 ? ' x' + it.cantidad : '')).join('\n');
         waEnviarCallMeBot('💰 ¡VENTA EN BONÜ.COM! 🎉\n\n🧾 Orden: ' + orderId + '\n💳 Pago: ' + paymentMethod + '\n📦 ' + nPiezas + ' pza(s):\n' + listaArt + (itemsVenta.length > 5 ? '\n• +' + (itemsVenta.length - 5) + ' más' : '') + '\n💵 Total: $' + Number(data.total).toFixed(2) + ' MXN\n👤 ' + waSanitizar(data.customerName || 'Cliente', 60) + '\n🚚 Entrega estimada: ' + fVMin + ' — ' + fVMax + '\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' })).catch(() => {});
     } catch (errW) { console.warn('Aviso WhatsApp venta fallo:', errW.message); }
+
+    /* [CJ-AUTO 2026-12-06] Pedido automático a CJ Dropshipping (fondo, no bloquea la venta) */
+    try {
+        cjAutoPedido(orderId).catch(e => console.warn('CJ-AUTO fallo:', e.message));
+    } catch (eCJ) { console.warn('CJ-AUTO lanzamiento fallo:', eCJ.message); }
 
     console.log(`✅ Orden creada: ${orderId} - ${paymentMethod} - $${data.total} MXN`);
     
@@ -1698,6 +1717,152 @@ app.post('/api/webhook/paypal', async (req, res) => {
 });
 
 /* ========== RUTAS PÚBLICAS ========== */
+/* ========== [CJ-AUTO 2026-12-06] AGENTE CJ — CONEXIÓN, MAPEO Y ESTADO (clave o admin) ========== */
+const _cjMapeoEnCurso = { activo: false };
+
+async function cjMapearTodoFondo() {
+    if (_cjMapeoEnCurso.activo) return;
+    _cjMapeoEnCurso.activo = true;
+    const estadoRef = firestore.collection('config').doc('cj_mapeo_estado');
+    try {
+        const snap = await firestore.collection('productos').where('proveedor', '==', 'CJ Dropshipping').get();
+        const prods = [];
+        snap.forEach(d => { const v = d.data() || {}; prods.push({ id: d.id, sku: String(v.sku || '').trim() }); });
+        await estadoRef.set({ enCurso: true, total: prods.length, ok: 0, fallo: 0, actualizado: new Date().toISOString() }, { merge: true });
+        let ok = 0, fallo = 0;
+        for (const p of prods) {
+            if (!p.sku) {
+                await firestore.collection('productos').doc(p.id).set({ cjMapeo: 'sin-sku' }, { merge: true });
+                continue;
+            }
+            try {
+                const token = await getCJToken();
+                const r1 = await fetch(`${CJ_API_URL}/product/list?productSku=${encodeURIComponent(p.sku)}&pageNum=1&pageSize=1`, { headers: { 'CJ-Access-Token': token } });
+                const d1 = await r1.json();
+                const item = ((d1.data || {}).list || [])[0];
+                if (d1.code !== 200 || !item || !String(p.sku).startsWith(String(item.productSku || ''))) {
+                    fallo++;
+                    await firestore.collection('productos').doc(p.id).set({ cjMapeo: 'revisar', cjError: 'SKU no hallado en CJ' }, { merge: true });
+                    await estadoRef.set({ fallo, actualizado: new Date().toISOString() }, { merge: true });
+                    await new Promise(r => setTimeout(r, 900));
+                    continue;
+                }
+                const r2 = await fetch(`${CJ_API_URL}/product/query?pid=${encodeURIComponent(item.pid)}`, { headers: { 'CJ-Access-Token': token } });
+                const d2 = await r2.json();
+                const variantes = ((d2.data || {}).variants || []);
+                if (d2.code !== 200 || !variantes.length) {
+                    fallo++;
+                    await estadoRef.set({ fallo, actualizado: new Date().toISOString() }, { merge: true });
+                    await new Promise(r => setTimeout(r, 900));
+                    continue;
+                }
+                const compactas = variantes.slice(0, 40).filter(v => v.vid).map(v => ({ vid: v.vid, sku: v.variantSku || '', key: v.variantKey || '', precio: parseFloat(v.variantSellPrice) || 0 }));
+                const elegida = compactas.find(c => c.sku === p.sku) || compactas[0];
+                await firestore.collection('productos').doc(p.id).set({
+                    cjPid: item.pid,
+                    cjVidDefault: elegida.vid,
+                    cjSkuDefault: elegida.sku,
+                    cjVariantes: compactas,
+                    cjMapeo: 'auto',
+                    cjMapeoFecha: new Date().toISOString()
+                }, { merge: true });
+                ok++;
+                await estadoRef.set({ ok, fallo, actualizado: new Date().toISOString() }, { merge: true });
+            } catch (e) { fallo++; }
+            await new Promise(r => setTimeout(r, 900));
+        }
+        await estadoRef.set({ enCurso: false, ok, fallo, terminado: new Date().toISOString() }, { merge: true });
+        console.log(`🤖 CJ mapeo terminado: ${ok} OK, ${fallo} fallo`);
+    } catch (e) {
+        await estadoRef.set({ enCurso: false, error: e.message, terminado: new Date().toISOString() }, { merge: true });
+    } finally { _cjMapeoEnCurso.activo = false; }
+}
+
+app.post('/admin-cj-config', verificarAdminOClave, async (req, res) => {
+    const apiKey = String((req.body || {}).apiKey || '').trim();
+    if (!apiKey || apiKey.length < 10) return res.status(400).json({ success: false, error: 'apiKey requerida' });
+    if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
+    await firestore.collection('config').doc('cj_config').set({ apiKey, actualizado: new Date().toISOString() }, { merge: true });
+    cjAccessToken = null;
+    cjApiKeyCache = '';
+    cjApiKeyCacheExpira = 0;
+    let tokenOk = false;
+    try { tokenOk = !!(await getCJToken()); } catch (e) { tokenOk = false; }
+    res.json({ success: true, tokenOk });
+});
+
+app.get('/admin-cj-estado', verificarAdminOClave, async (req, res) => {
+    if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
+    const cx = await cjEstadoConexion();
+    let mapeados = 0, sinSku = 0, pendientes = 0, total = 0;
+    try {
+        const snap = await firestore.collection('productos').where('proveedor', '==', 'CJ Dropshipping').get();
+        snap.forEach(d => {
+            total++;
+            const v = d.data() || {};
+            if (v.cjVidDefault) mapeados++;
+            else if (v.cjMapeo === 'sin-sku') sinSku++;
+            else pendientes++;
+        });
+    } catch (e) {}
+    let mapeo = {};
+    try { const md = await firestore.collection('config').doc('cj_mapeo_estado').get(); mapeo = md.data() || {}; } catch (e) {}
+    res.json({ success: true, ...cx, total, mapeados, sinSku, pendientes, mapeo, autoActivo: true });
+});
+
+app.post('/admin-cj-mapear', verificarAdminOClave, async (req, res) => {
+    if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
+    if (_cjMapeoEnCurso.activo) return res.json({ success: true, mensaje: 'Mapeo ya en curso' });
+    cjMapearTodoFondo().catch(e => console.warn('cjMapearTodoFondo:', e.message));
+    res.json({ success: true, mensaje: 'Mapeo iniciado en segundo plano' });
+});
+
+app.post('/admin-cj-mapear-sku', verificarAdminOClave, async (req, res) => {
+    const { productoId, sku } = req.body || {};
+    const skuLimpio = String(sku || '').trim();
+    if (!productoId || !skuLimpio) return res.status(400).json({ success: false, error: 'productoId y sku requeridos' });
+    if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
+    try {
+        const token = await getCJToken();
+        const r1 = await fetch(`${CJ_API_URL}/product/list?productSku=${encodeURIComponent(skuLimpio)}&pageNum=1&pageSize=1`, { headers: { 'CJ-Access-Token': token } });
+        const d1 = await r1.json();
+        const item = ((d1.data || {}).list || [])[0];
+        if (d1.code !== 200 || !item) return res.status(404).json({ success: false, error: 'SKU no hallado en CJ' });
+        const r2 = await fetch(`${CJ_API_URL}/product/query?pid=${encodeURIComponent(item.pid)}`, { headers: { 'CJ-Access-Token': token } });
+        const d2 = await r2.json();
+        const variantes = ((d2.data || {}).variants || []);
+        if (!variantes.length) return res.status(404).json({ success: false, error: 'Producto CJ sin variantes' });
+        const compactas = variantes.slice(0, 40).filter(v => v.vid).map(v => ({ vid: v.vid, sku: v.variantSku || '', key: v.variantKey || '', precio: parseFloat(v.variantSellPrice) || 0 }));
+        const elegida = compactas.find(c => c.sku === skuLimpio) || compactas[0];
+        await firestore.collection('productos').doc(String(productoId).slice(0, 60)).set({
+            cjPid: item.pid,
+            cjVidDefault: elegida.vid,
+            cjSkuDefault: elegida.sku,
+            cjVariantes: compactas,
+            cjMapeo: 'auto',
+            cjMapeoFecha: new Date().toISOString()
+        }, { merge: true });
+        res.json({ success: true, cjSkuDefault: elegida.sku, variantes: compactas.length });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.get('/admin-cj-pendientes', verificarAdminOClave, async (req, res) => {
+    if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
+    const out = [];
+    try {
+        const snap = await firestore.collection('productos').where('proveedor', '==', 'CJ Dropshipping').get();
+        snap.forEach(d => {
+            const v = d.data() || {};
+            if (!v.cjVidDefault) {
+                out.push({ id: d.id, nombre: String(v.nombre || '').slice(0, 90), sku: String(v.sku || ''), mapeo: v.cjMapeo || 'pendiente' });
+            }
+        });
+    } catch (e) {}
+    res.json({ success: true, pendientes: out.slice(0, 100), total: out.length });
+});
+
 app.get('/', (req, res) => res.json({ 
     success: true, 
     message: 'Bonü Backend v8.0 - Producción Completa', 
@@ -2641,7 +2806,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'HOSTING-DEPLOY 2026-12-04-R2',
+    version: 'v8.2-CJ-AUTO 2026-12-06',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -2793,9 +2958,24 @@ app.get('/api/products/:id', async (req, res) => {
 
 /* ========== PROVEEDORES ========== */
 let cjAccessToken = null, cjTokenExpiry = null, cjTokenPromise = null;
+/* [CJ-AUTO 2026-12-06] La llave CJ puede vivir en Render (CJ_API_KEY) o en Firestore config/cj_config.
+   Así Alberto NO toca variables de entorno: la llave se guarda por el panel/agente. */
+let cjApiKeyCache = '', cjApiKeyCacheExpira = 0;
+
+async function cjApiKeyDesdeConfig() {
+    if (cjApiKeyCache && Date.now() < cjApiKeyCacheExpira) return cjApiKeyCache;
+    if (!firestore) return '';
+    try {
+        const doc = await firestore.collection('config').doc('cj_config').get();
+        const k = String((doc.data() || {}).apiKey || '').trim();
+        if (k) { cjApiKeyCache = k; cjApiKeyCacheExpira = Date.now() + 10 * 60 * 1000; }
+        return k;
+    } catch (e) { return ''; }
+}
 
 async function getCJToken() {
-    if (!CJ_API_KEY) throw new Error('CJ_API_KEY no configurada');
+    const clave = (CJ_API_KEY || '').trim() || await cjApiKeyDesdeConfig();
+    if (!clave) throw new Error('CJ_API_KEY no configurada');
     
     if (cjAccessToken && cjTokenExpiry && new Date() < new Date(cjTokenExpiry)) {
         return cjAccessToken;
@@ -2808,7 +2988,7 @@ async function getCJToken() {
             const response = await fetch(`${CJ_API_URL}/authentication/getAccessToken`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ apiKey: CJ_API_KEY })
+                body: JSON.stringify({ apiKey: clave })
             });
             
             const data = await response.json();
@@ -2826,6 +3006,173 @@ async function getCJToken() {
     })();
     
     return cjTokenPromise;
+}
+
+/* ========== [CJ-AUTO 2026-12-06] PEDIDO AUTOMÁTICO A CJ CUANDO ENTRA UNA VENTA ========== */
+/* Cuando una orden se marca pagada, esta función crea el pedido en CJ Dropshipping
+   con la dirección del cliente y lo paga desde el SALDO CJ (payType=2).
+   Si no hay saldo, intenta crearlo sin pagar (payType=3) para que quede listo en el panel de CJ. */
+
+async function cjNombreLogistica(token, vid) {
+    const preferidos = ['CJPacket MX Ordinary', 'CJPacket MX Sensitive', 'CJPacket Ordinary', 'YunExpress Ordinary'];
+    try {
+        const r = await fetch(`${CJ_API_URL}/logistic/freightCalculate`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'CJ-Access-Token': token },
+            body: JSON.stringify({ startCountryCode: 'CN', endCountryCode: 'MX', products: [{ quantity: 1, vid }] })
+        });
+        const d = await r.json();
+        const nombres = (((d.data || {}).list || []) || []).map(x => x.logisticName).filter(Boolean);
+        return nombres.find(n => preferidos.includes(n)) || nombres[0] || 'CJPacket MX Ordinary';
+    } catch (e) {
+        return 'CJPacket MX Ordinary';
+    }
+}
+
+async function cjAutoPedido(orderId) {
+    if (!firestore) return;
+    const ref = firestore.collection('pedidos').doc(orderId);
+    const doc = await ref.get();
+    if (!doc.exists) return;
+    const orden = doc.data() || {};
+    if (orden.cjEstado) return; /* ya gestionado */
+    
+    const items = (orden.items || []).filter(i => String(i.proveedor || '').trim().toLowerCase() === 'cj dropshipping');
+    if (!items.length) return; /* nada de CJ en esta orden */
+    
+    console.log(`🤖 CJ-AUTO: procesando pedido ${orderId} (${items.length} item CJ)`);
+    
+    const lineas = [];
+    const faltantes = [];
+    for (const it of items) {
+        try {
+            const prodDoc = await firestore.collection('productos').doc(it.id).get();
+            const prod = prodDoc.data() || {};
+            if (prod.cjVidDefault) {
+                lineas.push({
+                    vid: prod.cjVidDefault,
+                    quantity: Math.min(30, parseInt(it.cantidad, 10) || 1),
+                    storeProductName: String(it.nombre || '').slice(0, 200)
+                });
+            } else {
+                faltantes.push(String(it.nombre || it.id).slice(0, 60));
+            }
+        } catch (eP) {
+            faltantes.push(String(it.nombre || it.id).slice(0, 60));
+        }
+    }
+    
+    if (!lineas.length) {
+        await ref.set({
+            cjEstado: 'mapeo-pendiente',
+            cjFaltantes: faltantes,
+            cjNota: 'Productos CJ sin variante mapeada — pásalo manual o mapea en Conexión CJ'
+        }, { merge: true });
+        waEnviarCallMeBot('⚠️ CJ AUTOMÁTICO — SIN MAPEO\n\n🧾 ' + orderId + '\n❓ Productos CJ sin variante conectada:\n' + faltantes.map(f => '• ' + f).join('\n') + '\n\n👉 Pasa el pedido manual en CJ o usa el panel: Órdenes → Conexión CJ → Mapear variantes').catch(() => {});
+        return;
+    }
+    
+    let token;
+    try { token = await getCJToken(); }
+    catch (eT) {
+        await ref.set({ cjEstado: 'error-cj', cjError: 'sin llave CJ: ' + eT.message }, { merge: true });
+        waEnviarCallMeBot('⚠️ CJ AUTOMÁTICO — SIN LLAVE CJ\n\n🧾 ' + orderId + '\nGuarda tu API Key de CJ en: Panel → Órdenes → Conexión CJ').catch(() => {});
+        return;
+    }
+    
+    /* Dirección: preferir direccionDetalles (campos separados del checkout); fallback al texto */
+    const det = orden.direccionDetalles || {};
+    const dirTxt = typeof orden.direccion === 'string' ? orden.direccion : String((orden.direccion || {}).direccion || '');
+    const calle = String(det.calle || dirTxt || 'Sin dirección').slice(0, 490);
+    const ciudad = String(det.ciudad || '').slice(0, 90) || 'Ciudad de Mexico';
+    const estado = String(det.estado || '').slice(0, 90) || 'Ciudad de Mexico';
+    const cp = String(det.cp || '').slice(0, 18);
+    const telefono = String(det.telefono || orden.phone || '').slice(0, 20);
+    
+    const logisticName = await cjNombreLogistica(token, lineas[0].vid);
+    
+    const cuerpo = {
+        orderNumber: orderId,
+        shippingCountryCode: 'MX',
+        shippingCountry: 'Mexico',
+        shippingProvince: estado,
+        shippingCity: ciudad,
+        shippingAddress: calle,
+        shippingAddress2: String(det.colonia || '').slice(0, 490) || undefined,
+        shippingZip: cp || undefined,
+        shippingCustomerName: String(orden.usuario || 'Cliente').slice(0, 90),
+        shippingPhone: telefono || undefined,
+        fromCountryCode: 'CN',
+        logisticName,
+        payType: 2,
+        isSandbox: 0,
+        email: String(orden.emailCliente || '').slice(0, 90) || undefined,
+        products: lineas
+    };
+    
+    const crear = async (payType) => {
+        const r = await fetch(`${CJ_API_URL}/shopping/order/createOrderV2`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'CJ-Access-Token': token },
+            body: JSON.stringify({ ...cuerpo, payType })
+        });
+        return await r.json();
+    };
+    
+    let resp = await crear(2);
+    let modo = 'saldo CJ';
+    if (resp.code !== 200) {
+        console.warn('CJ-AUTO payType=2 fallo (' + resp.code + ' ' + resp.message + ') — intento payType=3');
+        resp = await crear(3);
+        modo = 'orden creada sin pagar (faltó saldo)';
+    }
+    
+    if (resp.code !== 200) {
+        await ref.set({ cjEstado: 'error-cj', cjError: String(resp.message || 'error CJ').slice(0, 200) }, { merge: true });
+        waEnviarCallMeBot('❌ CJ AUTOMÁTICO — ERROR\n\n🧾 ' + orderId + '\nCJ respondió: ' + String(resp.message || 'desconocido').slice(0, 120) + '\n\n👉 Pasa este pedido manual en CJ').catch(() => {});
+        return;
+    }
+    
+    const dd = resp.data || {};
+    const cjOrderId = dd.orderId || (Array.isArray(dd.cjOrderNumbers) && dd.cjOrderNumbers[0]) || '';
+    const costoTotalUsd = parseFloat(dd.actualPayment) || parseFloat(dd.orderOriginalAmount) || null;
+    const costoProdUsd = parseFloat(dd.productAmount) || null;
+    const costoEnvioUsd = parseFloat(dd.postageAmount) || null;
+    const porPagar = !costoTotalUsd; /* payType=3 no cobra */
+    
+    await ref.set({
+        cjEstado: porPagar ? 'creado-por-pagar' : 'enviado',
+        cjOrderId: String(cjOrderId).slice(0, 60),
+        cjShipmentOrderId: String(dd.shipmentOrderId || '').slice(0, 60),
+        cjLogistica: logisticName,
+        cjCostoTotalUsd: costoTotalUsd,
+        cjCostoProductoUsd: costoProdUsd,
+        cjCostoEnvioUsd: costoEnvioUsd,
+        cjModo: modo,
+        cjAutoFecha: new Date().toISOString()
+    }, { merge: true });
+    
+    console.log(`🤖 CJ-AUTO: ${orderId} -> CJ ${cjOrderId} (${modo}) costo $${costoTotalUsd || '?'} USD`);
+    
+    waEnviarCallMeBot(porPagar
+        ? '🤖 CJ AUTOMÁTICO — PEDIDO CREADO (POR PAGAR)\n\n🧾 ' + orderId + '\n🌐 Folio CJ: ' + cjOrderId + '\n🚚 Envío: ' + logisticName + '\n⚠️ No hubo saldo CJ para pagarlo: entra a CJ → Orders y paga ese pedido.\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' })
+        : '🤖 CJ AUTOMÁTICO — PEDIDO ENVIADO A CJ ✅\n\n🧾 ' + orderId + '\n🌐 Folio CJ: ' + cjOrderId + '\n🚚 Envío: ' + logisticName + '\n💵 Costo CJ: $' + (costoTotalUsd || '?') + ' USD (producto $' + (costoProdUsd || '?') + ' + envío $' + (costoEnvioUsd || '?') + ')\n💳 Pagado de tu saldo CJ\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' })
+    ).catch(() => {});
+}
+
+async function cjEstadoConexion() {
+    let tokenOk = false, saldo = null, error = null;
+    try {
+        const t = await getCJToken();
+        tokenOk = !!t;
+        if (tokenOk) {
+            const r = await fetch(`${CJ_API_URL}/shopping/pay/getBalance`, { headers: { 'CJ-Access-Token': t } });
+            const d = await r.json();
+            if (d.code === 200) saldo = d.data;
+            else error = d.message || 'saldo no disponible';
+        }
+    } catch (e) { error = e.message; }
+    return { tokenOk, saldo, error };
 }
 
 app.get('/api/cj/product/:sku', verificarAdmin, async (req, res) => {
@@ -2895,6 +3242,20 @@ app.post('/api/cj/import', verificarAdmin, async (req, res) => {
         const producto = listData.data.list[0];
         const nombre = producto.productNameEn || producto.productName || `Producto ${sku}`;
         
+        /* [CJ-AUTO 2026-12-06] Guardar también pid + variantes de una vez, para el pedido automático */
+        let cjVidDefault = '', cjVariantes = [];
+        try {
+            const pidCJ = producto.pid;
+            if (pidCJ) {
+                const qRes = await fetch(`${CJ_API_URL}/product/query?pid=${encodeURIComponent(pidCJ)}`, { headers: { 'CJ-Access-Token': token } });
+                const qData = await qRes.json();
+                const vs = ((qData.data || {}).variants || []);
+                cjVariantes = vs.slice(0, 40).filter(v => v.vid).map(v => ({ vid: v.vid, sku: v.variantSku || '', key: v.variantKey || '', precio: parseFloat(v.variantSellPrice) || 0 }));
+                const ele = cjVariantes.find(c => c.sku === sku) || cjVariantes[0];
+                cjVidDefault = ele ? ele.vid : '';
+            }
+        } catch (eV) { console.warn('CJ import variantes:', eV.message); }
+        
         const productoFinal = {
             sku,
             nombre,
@@ -2908,6 +3269,10 @@ app.post('/api/cj/import', verificarAdmin, async (req, res) => {
             rating: 0,
             imagenes: producto.productImage ? [producto.productImage] : ['https://picsum.photos/500/500'],
             proveedor: 'CJ Dropshipping',
+            cjPid: producto.pid || '',
+            cjVidDefault,
+            cjVariantes,
+            cjMapeo: cjVidDefault ? 'auto' : 'sin-sku',
             fechaAgregado: new Date().toISOString()
         };
         
