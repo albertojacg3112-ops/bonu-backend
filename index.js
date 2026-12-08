@@ -2815,7 +2815,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v8.2-CJ-AUTO 2026-12-06',
+    version: 'v8.3-VARIANTE-ENVIO 2026-12-08',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -3278,14 +3278,16 @@ app.get('/api/cj/product/:sku', verificarAdmin, async (req, res) => {
            ya convertido a MXN, en el MISMO formato que AliExpress para que el formulario las
            autollene igual (chips + versiones con precio propio). */
         let variantes = [];
+        let variantesCrudas = [];
         try {
             if (product.pid) {
                 const qRes = await fetch(`${CJ_API_URL}/product/query?pid=${encodeURIComponent(product.pid)}`, { headers: { 'CJ-Access-Token': token } });
                 const qData = await qRes.json();
                 const vs = ((qData.data || {}).variants || []);
                 const nombresProps = String((qData.data || {}).variantKeys || '').split(',').map(s => s.trim()).filter(Boolean);
-                variantes = vs
-                    .filter(v => v && parseFloat(v.variantSellPrice) > 0 && v.variantKey && v.variantKey !== 'A')
+                variantesCrudas = vs
+                    .filter(v => v && parseFloat(v.variantSellPrice) > 0 && v.variantKey && v.variantKey !== 'A');
+                variantes = variantesCrudas
                     .slice(0, 60)
                     .map(v => {
                         const partes = String(v.variantKey || '').split('/').map(s => s.trim()).filter(Boolean);
@@ -3303,8 +3305,51 @@ app.get('/api/cj/product/:sku', verificarAdmin, async (req, res) => {
             }
         } catch (eV) { console.warn('CJ preview variantes:', eV.message); }
         
-        const precioMxn = aMxn(product.sellingPrice);
-        const costoMxn = aMxn(product.costPrice);
+        /* [VARIANTE-EXACTA 2026-12-08] Cuando Alberto pega el SKU de UNA VARIANTE (ej.
+           CJJT154020726ZA), CJ regresa el producto PADRE SIN precio base (sellingPrice=null)
+           y el formulario acababa tomando la variante MÁS BARATA ($6.88) en vez de SU variante
+           ($7.28) — por eso el costo no cuadraba con CJ. Ahora: si el SKU pedido es una de las
+           variantes, el precio de ESA variante ES el costo base. */
+        const skuPedido = String(sku || '').trim().toUpperCase();
+        const vPedida = variantesCrudas.find(v => String(v.variantSku || '').trim().toUpperCase() === skuPedido) || null;
+        let precioUsdBase = parseFloat(product.sellingPrice);
+        let baseFuente = 'CJ producto';
+        if (vPedida && parseFloat(vPedida.variantSellPrice) > 0) {
+            precioUsdBase = parseFloat(vPedida.variantSellPrice);
+            baseFuente = 'CJ variante pedida';
+        }
+        const precioMxn = aMxn(precioUsdBase);
+        let costoMxn = aMxn(product.costPrice);
+        if (!(costoMxn > 0) && precioMxn > 0) costoMxn = precioMxn;
+        
+        /* [ENVIO-REAL-CJ 2026-12-08] CJ NO incluye el envío en el precio de la variante: el flete
+           se cobra APARTE (ej. CJJT154020726ZA: $7.28 producto + $18.44 envío a México). Antes
+           bonü ponía solo el producto y por eso los precios no cuadraban con lo que Alberto ve
+           en CJ. Calculo el flete REAL CN→MX de 1 pieza de la variante base (el método más
+           barato) y lo entrego para que el formulario lo sume al costo. Si falla, no tumba la
+           importación: envioMxn queda en 0 y el formulario avisa. */
+        let envioUsd = 0, envioMxn = 0, metodoEnvio = '';
+        try {
+            const vidEnvio = (vPedida && vPedida.vid) || (variantesCrudas[0] && variantesCrudas[0].vid) || '';
+            if (vidEnvio) {
+                const fRes = await fetch(`${CJ_API_URL}/logistic/freightCalculate`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', 'CJ-Access-Token': token },
+                    body: JSON.stringify({ startCountryCode: 'CN', endCountryCode: 'MX', products: [{ quantity: 1, vid: vidEnvio }] })
+                });
+                const fData = await fRes.json();
+                const listaF = Array.isArray(fData.data) ? fData.data : (((fData.data || {}).list) || []);
+                const okF = listaF.filter(x => x && parseFloat(x.logisticPrice) > 0)
+                    .sort((a, b) => parseFloat(a.logisticPrice) - parseFloat(b.logisticPrice));
+                if (okF.length) {
+                    envioUsd = Math.round(parseFloat(okF[0].logisticPrice) * 100) / 100;
+                    envioMxn = aMxn(envioUsd);
+                    metodoEnvio = String(okF[0].logisticName || '');
+                }
+            }
+        } catch (eF) { console.warn('CJ preview envio:', eF.message); }
+        
+        const variantePedida = vPedida ? { vid: String(vPedida.vid || ''), sku: String(vPedida.variantSku || ''), key: String(vPedida.variantKey || '') } : null;
         
         /* [SAGA4-CJ 2026-12-06] precio de venta sugerido con el margen/cashback configurados (igual que AliExpress) */
         let preciosSugeridos = null;
@@ -3332,7 +3377,12 @@ app.get('/api/cj/product/:sku', verificarAdmin, async (req, res) => {
                 images: product.productImage ? [product.productImage] : [],
                 sku: product.productSku || sku,
                 pid: product.pid || '',
-                variantes
+                variantes,
+                envioMxn,
+                envioUsd,
+                metodoEnvio,
+                variantePedida,
+                baseFuente
             },
             preciosSugeridos,
             tasaUsdMxn: tasa,
