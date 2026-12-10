@@ -2815,7 +2815,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v8.3-VARIANTE-ENVIO 2026-12-08',
+    version: 'v8.4-AE-BUSCAR 2026-12-10',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -5523,6 +5523,177 @@ app.get('/api/admin/aliexpress/producto', verificarAdmin, async (req, res) => {
         });
     } catch (error) {
         console.error('❌ Error AliExpress:', error.message);
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+/* ============================================================
+   ========== [AE-BUSCAR 2026-12-10] BUSCADOR ALIEXPRESS ==========
+   Puerta para el pipeline del agente (mismo estilo que /admin-frontend-deploy):
+   POST /admin-aliexpress-buscar    headers: x-clave: <clave del agente>
+   body: { keyword, pageNum=1, pageSize=8 }
+   Devuelve: { success, items:[{ id, nombre, costoUsd, envioUsd, metodo, img, url, ventas }] }
+   - El costo y el envío vienen en USD con destino México (ship_to_country=MX).
+   - El envío se calcula producto por producto con la API de fletes de AliExpress;
+     si un producto no tiene flete calculable, envioUsd=null y el pipeline lo descarta.
+   - El nombre del API de búsqueda cambia según versión del gateway: se prueban los
+     conocidos y se memoriza el que funcione (AE_SEARCH_METODO_OK).
+   ============================================================ */
+const AE_SEARCH_METODOS = ['aliexpress.ds.product.search', 'aliexpress.ds.product.search.post'];
+let AE_SEARCH_METODO_OK = '';
+const AE_FLETE_METODOS = ['aliexpress.logistics.ds.freight.calculate', 'aliexpress.receiving.freight.calculate'];
+let AE_FLETE_METODO_OK = '';
+
+function aeBuscarClave(obj, clave, prof = 0) {
+    if (!obj || typeof obj !== 'object' || prof > 9) return undefined;
+    if (obj[clave] !== undefined) return obj[clave];
+    for (const k of Object.keys(obj)) {
+        const v = obj[k];
+        if (v && typeof v === 'object') {
+            const hallado = aeBuscarClave(v, clave, prof + 1);
+            if (hallado !== undefined) return hallado;
+        }
+    }
+    return undefined;
+}
+
+/* Localiza en cualquier profundidad el arreglo de items de una respuesta AE:
+   los wrappers reales varían (products.item, results.item, item, p_0...). */
+function aeBuscarArregloItems(obj, prof = 0) {
+    if (!obj || typeof obj !== 'object' || prof > 9) return null;
+    for (const k of ['item', 'items', 'p_0', 'list', 'results', 'products']) {
+        const v = obj[k];
+        if (Array.isArray(v) && v.length && typeof v[0] === 'object') return v;
+        if (v && typeof v === 'object') {
+            const anidado = aeBuscarArregloItems(v, prof + 1);
+            if (anidado) return anidado;
+        }
+    }
+    return null;
+}
+
+function aeNumero(x) {
+    if (x === undefined || x === null) return NaN;
+    const n = parseFloat(String(x).replace(/[^\d.]/g, ''));
+    return Number.isNaN(n) ? NaN : n;
+}
+
+async function aeFleteMX(productoId) {
+    for (const metodo of (AE_FLETE_METODO_OK ? [AE_FLETE_METODO_OK] : AE_FLETE_METODOS)) {
+        try {
+            const d = await aeLlamar(metodo, {
+                product_id: productoId,
+                quantity: 1,
+                ship_to_country: 'MX',
+                currency_code: 'USD',
+                language: 'en_US'
+            });
+            if (d.error_response) continue;
+            /* escanea la respuesta buscando precios de opciones de envío:
+               cada opción trae un nombre de servicio y un precio numérico */
+            const opciones = [];
+            const escanear = (o, prof = 0) => {
+                if (!o || typeof o !== 'object' || prof > 9 || opciones.length > 40) return;
+                if (Array.isArray(o)) { o.forEach(x => escanear(x, prof + 1)); return; }
+                for (const k of Object.keys(o)) {
+                    const v = o[k];
+                    if (Array.isArray(v)) { v.forEach(x => escanear(x, prof + 1)); continue; }
+                    if (v && typeof v === 'object') { escanear(v, prof + 1); continue; }
+                    if (/logistic|freight|shipping|envio|amount|price|fee/i.test(k)) {
+                        const n = aeNumero(v);
+                        if (!Number.isNaN(n) && n > 0 && n < 200) opciones.push(n);
+                    }
+                }
+            };
+            escanear(d);
+            if (opciones.length) {
+                AE_FLETE_METODO_OK = metodo;
+                return { envioUsd: Math.min(...opciones), metodo: metodo.split('.').pop() };
+            }
+        } catch (eF) { /* siguiente método */ }
+    }
+    return { envioUsd: null, metodo: 'sin-flete' };
+}
+
+app.post('/admin-aliexpress-buscar', verificarAdminOClave, async (req, res) => {
+    if (!AE_KEY || !AE_SECRET) {
+        return res.status(500).json({ success: false, error: 'Credenciales AliExpress no configuradas en el servidor' });
+    }
+    const token = await aeTokenFresco();
+    if (!token) {
+        return res.status(500).json({ success: false, error: 'No hay token de AliExpress. Autoriza la app y canjea el code primero.' });
+    }
+    const keyword = String((req.body && req.body.keyword) || '').trim();
+    if (!keyword) return res.status(400).json({ success: false, error: 'Falta keyword' });
+    const pageNum = Math.max(1, parseInt((req.body && req.body.pageNum)) || 1);
+    const pageSize = Math.min(10, Math.max(1, parseInt((req.body && req.body.pageSize)) || 8));
+    try {
+        let data = null, metodoUsado = '';
+        const metodos = AE_SEARCH_METODO_OK ? [AE_SEARCH_METODO_OK] : AE_SEARCH_METODOS;
+        for (const metodo of metodos) {
+            data = await aeLlamar(metodo, {
+                keywords: keyword,
+                page_num: pageNum,
+                page_size: pageSize,
+                ship_to_country: 'MX',
+                target_currency: 'USD',
+                target_language: 'en'
+            });
+            const er = data.error_response;
+            const esMetodoInvalido = er && /method|api name|InvalidMethod|isp\./i.test(`${er.code || ''} ${er.msg || ''} ${er.sub_msg || ''}`);
+            if (!esMetodoInvalido) { AE_SEARCH_METODO_OK = metodo; metodoUsado = metodo; break; }
+            console.warn(`⚠️ AE-BUSCAR: el método "${metodo}" no existe en este gateway, pruebo el siguiente...`);
+        }
+        if (!data) return res.status(500).json({ success: false, error: 'AliExpress no respondió' });
+        const er0 = data.error_response;
+        if (er0) {
+            return res.status(400).json({
+                success: false,
+                error: `AliExpress gateway: ${er0.msg || 'error'} ${er0.sub_msg || ''}`,
+                codigo: er0.code
+            });
+        }
+        const r = data['aliexpress_ds_product_search_response']
+               || data['aliexpress_ds_product_search_post_response'] || {};
+        if (r.error_response) {
+            return res.status(400).json({
+                success: false,
+                error: `AliExpress: ${r.error_response.msg || 'error'} ${r.error_response.sub_msg || ''}`,
+                codigo: r.error_response.code
+            });
+        }
+        const result = r.result || {};
+        let items = aeBuscarArregloItems(result) || [];
+        /* sin arreglos útiles: puede ser permiso del API faltante en la app */
+        if (!items.length) {
+            return res.status(400).json({
+                success: false,
+                error: 'AliExpress respondió sin items (revisa que el API de búsqueda DS esté autorizado en tu app).',
+                metodoUsado, raw: JSON.stringify(data).slice(0, 1200)
+            });
+        }
+        const salida = [];
+        for (const it of items.slice(0, pageSize)) {
+            const id = String(it.productId || it.product_id || it.itemId || '');
+            const nombre = String(it.productTitle || it.subject || it.title || '').trim();
+            const costo = aeNumero(it.offer_sale_price ?? it.target_sale_price ?? it.sku_min_price
+                ?? (it.price && (it.price.offer_sale_price ?? it.price.min_amount ?? it.price.min_activity_amount))
+                ?? it.price);
+            const img = String(it.product_main_image_url || it.image_url || it.main_image || '');
+            const url = String(it.product_detail_url || it.detail_url || '');
+            const ventas = parseInt(it.lastest_volume ?? it.latest_volume ?? it.sales_volume ?? 0, 10) || 0;
+            if (!id || !nombre || Number.isNaN(costo) || !img) continue;
+            const flete = await aeFleteMX(id);
+            salida.push({
+                id, nombre: nombre.slice(0, 90),
+                costoUsd: Math.round(costo * 100) / 100,
+                envioUsd: flete.envioUsd === null ? null : Math.round(flete.envioUsd * 100) / 100,
+                metodo: flete.metodo, img, url, ventas
+            });
+        }
+        res.json({ success: true, items: salida, metodoUsado, keyword });
+    } catch (error) {
+        console.error('❌ AE-BUSCAR:', error.message);
         res.status(500).json({ success: false, error: error.message });
     }
 });
