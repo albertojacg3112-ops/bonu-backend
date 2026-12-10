@@ -2905,7 +2905,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v8.5.1-OCULTO-AEFIX 2026-12-11',
+    version: 'v8.5.3-OCULTO-VIVO 2026-12-11',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -5658,15 +5658,19 @@ let AE_SEARCH_METODO_OK = '';
 const AE_FLETE_METODOS = ['aliexpress.logistics.ds.freight.calculate', 'aliexpress.receiving.freight.calculate', 'aliexpress.logistics.buyer.freight.calculate'];
 let AE_FLETE_METODO_OK = '';
 
-/* [AEFIX] Cada método usa nombres de parámetros distintos */
+/* [AEFIX] Cada método usa nombres de parámetros distintos.
+   [AEFIX2 2026-12-11] El feed DS exige feed_name (doc oficial: "DS bestseller").
+   Se puede cambiar con la variable ALIEXPRESS_FEED_NAME en Render. */
+const AE_FEED_NAME = process.env.ALIEXPRESS_FEED_NAME || 'DS bestseller';
+
 function aeParamsBusqueda(metodo, keyword, pageNum, pageSize) {
     if (metodo.indexOf('affiliate.') !== -1) {
         return { keywords: keyword, page_no: pageNum, page_size: pageSize,
                  ship_to_country: 'MX', target_currency: 'USD', target_language: 'en' };
     }
-    return { keywords: keyword, page_num: pageNum, page_size: pageSize,
-             ship_to_country: 'MX', target_currency: 'USD', target_language: 'en',
-             country: 'MX' };
+    return { feed_name: AE_FEED_NAME, keywords: keyword, country: 'MX',
+             page_num: pageNum, page_no: pageNum, page_size: pageSize,
+             ship_to_country: 'MX', target_currency: 'USD', target_language: 'en' };
 }
 
 /* [AEFIX] Localiza el nodo _response de la respuesta GOP sin importar el método */
@@ -5764,6 +5768,68 @@ async function aeFleteMX(productoId) {
     return { envioUsd: 0, metodo: 'sin-flete' };
 }
 
+/* [BUSCAR-VIVO 2026-12-11] Núcleo de búsqueda AE reutilizable: lo usa la ruta
+   /admin-aliexpress-buscar (el pipeline) y la búsqueda EN VIVO del botón azul. */
+async function aeBuscarInterno(keyword, pageNum, pageSize) {
+    const metodos = AE_SEARCH_METODO_OK ? [AE_SEARCH_METODO_OK] : AE_SEARCH_METODOS;
+    let itemsHallados = null, metodoUsado = '';
+    let ultimoError = 'AliExpress no respondió', ultimoRaw = '';
+    for (const metodo of metodos) {
+        let data = null;
+        try {
+            data = await aeLlamar(metodo, aeParamsBusqueda(metodo, keyword, pageNum, pageSize));
+        } catch (eL) {
+            ultimoError = `AliExpress ${metodo}: ${eL.message}`;
+            continue;
+        }
+        const r = aeNodoRespuesta(data);
+        const er = (r && r.error_response) || (data && data.error_response) || null;
+        if (er) {
+            const txtErr = `${er.code || ''} ${er.msg || ''} ${er.sub_msg || ''}`;
+            ultimoError = `AliExpress gateway: ${er.msg || 'error'} ${er.sub_msg || ''} (${er.code || '?'})`;
+            ultimoRaw = JSON.stringify(data).slice(0, 1200);
+            const esMetodoInvalido = /method|api name|api path|InvalidApiPath|InvalidMethod|invalid-parameter|missingparameter|mandatory|not supplied|not authorized|permission|isp\./i.test(txtErr);
+            if (esMetodoInvalido) {
+                console.warn(`⚠️ AE-BUSCAR: "${metodo}" no disponible aquí (${er.code || '?'}), pruebo el siguiente...`);
+                continue;
+            }
+            break; /* error real distinto: lo reporto tal cual */
+        }
+        const items = aeBuscarArregloItems((r && r.result) || r) || [];
+        if (items.length) {
+            AE_SEARCH_METODO_OK = metodo; metodoUsado = metodo;
+            itemsHallados = items;
+            break;
+        }
+        ultimoError = `AliExpress respondió sin productos para "${keyword}" (vía ${metodo})`;
+        ultimoRaw = data ? JSON.stringify(data).slice(0, 1200) : '';
+    }
+    if (!itemsHallados) {
+        return { ok: false, error: ultimoError, raw: ultimoRaw, metodoUsado };
+    }
+    const salida = [];
+    for (const it of itemsHallados.slice(0, pageSize)) {
+        const id = String(it.productId ?? it.product_id ?? it.itemId ?? it.id ?? '');
+        const nombre = String(it.productTitle ?? it.product_title ?? it.subject ?? it.title ?? '').trim();
+        const costo = aeNumero(it.offer_sale_price ?? it.offerSalePrice ?? it.target_sale_price ?? it.targetSalePrice
+            ?? it.sku_min_price ?? it.skuMinPrice ?? it.minPrice
+            ?? (it.price && (it.price.offer_sale_price ?? it.price.min_amount ?? it.price.min_activity_amount))
+            ?? it.price);
+        const img = String(it.product_main_image_url || it.productMainImageUrl || it.image_url || it.imageUrl || it.main_image || '');
+        const url = String(it.product_detail_url || it.productDetailUrl || it.detail_url || it.detailUrl || '');
+        const ventas = parseInt(it.lastest_volume ?? it.latest_volume ?? it.latestVolume ?? it.sales_volume ?? 0, 10) || 0;
+        if (!id || !nombre || Number.isNaN(costo) || !img) continue;
+        const flete = await aeFleteMX(id);
+        salida.push({
+            id, nombre: nombre.slice(0, 90),
+            costoUsd: Math.round(costo * 100) / 100,
+            envioUsd: flete.envioUsd === null ? null : Math.round(flete.envioUsd * 100) / 100,
+            metodo: flete.metodo, img, url, ventas
+        });
+    }
+    return { ok: true, items: salida, metodoUsado };
+}
+
 app.post('/admin-aliexpress-buscar', verificarAdminOClave, async (req, res) => {
     if (!AE_KEY || !AE_SECRET) {
         return res.status(500).json({ success: false, error: 'Credenciales AliExpress no configuradas en el servidor' });
@@ -5777,75 +5843,101 @@ app.post('/admin-aliexpress-buscar', verificarAdminOClave, async (req, res) => {
     const pageNum = Math.max(1, parseInt((req.body && req.body.pageNum)) || 1);
     const pageSize = Math.min(10, Math.max(1, parseInt((req.body && req.body.pageSize)) || 8));
     try {
-        /* [AEFIX 2026-12-11] Prueba los candidatos reales y salta cualquier error
-           del gateway que indique método o permiso no disponible (InvalidApiPath,
-           InvalidMethod, invalid-parameter, app sin permiso). Memoriza el primero
-           que devuelva productos. Cada método firma sus propios parámetros. */
-        const metodos = AE_SEARCH_METODO_OK ? [AE_SEARCH_METODO_OK] : AE_SEARCH_METODOS;
-        let itemsHallados = null, rOk = null, metodoUsado = '';
-        let ultimoError = 'AliExpress no respondió', ultimoRaw = '';
-        for (const metodo of metodos) {
-            let data = null;
-            try {
-                data = await aeLlamar(metodo, aeParamsBusqueda(metodo, keyword, pageNum, pageSize));
-            } catch (eL) {
-                ultimoError = `AliExpress ${metodo}: ${eL.message}`;
-                continue;
-            }
-            const r = aeNodoRespuesta(data);
-            const er = (r && r.error_response) || (data && data.error_response) || null;
-            if (er) {
-                const txtErr = `${er.code || ''} ${er.msg || ''} ${er.sub_msg || ''}`;
-                ultimoError = `AliExpress gateway: ${er.msg || 'error'} ${er.sub_msg || ''} (${er.code || '?'})`;
-                ultimoRaw = JSON.stringify(data).slice(0, 1200);
-                const esMetodoInvalido = /method|api name|api path|InvalidApiPath|InvalidMethod|invalid-parameter|not authorized|permission|isp\./i.test(txtErr);
-                if (esMetodoInvalido) {
-                    console.warn(`⚠️ AE-BUSCAR: "${metodo}" no disponible aquí (${er.code || '?'}), pruebo el siguiente...`);
-                    continue;
-                }
-                break; /* error real distinto: lo reporto tal cual */
-            }
-            const items = aeBuscarArregloItems((r && r.result) || r) || [];
-            if (items.length) {
-                AE_SEARCH_METODO_OK = metodo; metodoUsado = metodo;
-                rOk = r; itemsHallados = items;
-                break;
-            }
-            ultimoError = `AliExpress respondió sin productos para "${keyword}" (vía ${metodo})`;
-            ultimoRaw = data ? JSON.stringify(data).slice(0, 1200) : '';
+        const r = await aeBuscarInterno(keyword, pageNum, pageSize);
+        if (!r.ok) {
+            return res.status(400).json({ success: false, error: r.error, metodoUsado: r.metodoUsado, raw: r.raw });
         }
-        if (!itemsHallados) {
-            return res.status(400).json({
-                success: false,
-                error: ultimoError,
-                metodoUsado,
-                raw: ultimoRaw
-            });
-        }
-        const salida = [];
-        for (const it of itemsHallados.slice(0, pageSize)) {
-            const id = String(it.productId ?? it.product_id ?? it.itemId ?? it.id ?? '');
-            const nombre = String(it.productTitle ?? it.product_title ?? it.subject ?? it.title ?? '').trim();
-            const costo = aeNumero(it.offer_sale_price ?? it.offerSalePrice ?? it.target_sale_price ?? it.targetSalePrice
-                ?? it.sku_min_price ?? it.skuMinPrice ?? it.minPrice
-                ?? (it.price && (it.price.offer_sale_price ?? it.price.min_amount ?? it.price.min_activity_amount))
-                ?? it.price);
-            const img = String(it.product_main_image_url || it.productMainImageUrl || it.image_url || it.imageUrl || it.main_image || '');
-            const url = String(it.product_detail_url || it.productDetailUrl || it.detail_url || it.detailUrl || '');
-            const ventas = parseInt(it.lastest_volume ?? it.latest_volume ?? it.latestVolume ?? it.sales_volume ?? 0, 10) || 0;
-            if (!id || !nombre || Number.isNaN(costo) || !img) continue;
-            const flete = await aeFleteMX(id);
-            salida.push({
-                id, nombre: nombre.slice(0, 90),
-                costoUsd: Math.round(costo * 100) / 100,
-                envioUsd: flete.envioUsd === null ? null : Math.round(flete.envioUsd * 100) / 100,
-                metodo: flete.metodo, img, url, ventas
-            });
-        }
-        res.json({ success: true, items: salida, metodoUsado, keyword });
+        res.json({ success: true, items: r.items, metodoUsado: r.metodoUsado, keyword });
     } catch (error) {
         console.error('❌ AE-BUSCAR:', error.message);
         res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+/* ========== [BUSCAR-VIVO 2026-12-11] BÚSQUEDA EN VIVO DEL BOTÓN AZUL ==========
+   POST /admin-buscar-vivo  body: { fuente: cat1|cat2|todos, keyword?, max? }
+   Cuando Alberto da clic en «Buscar nuevos productos», el panel pide esto y le
+   pinta al INSTANTE una muestra real de lo que hay en el catálogo elegido.
+   SOLO LECTURA: no escribe nada en Firestore. La lista completa de 100 la sigue
+   preparando el pipeline y llega sola al panel con su WhatsApp.
+   El costo y el precio sugerido usan la misma regla de siempre (dólar mínimo $20,
+   margen y cashback configurados). */
+const VIVO_KEYWORDS_DEFECTO = ['smart watch', 'wireless earbuds', 'women dress', 'phone case'];
+
+async function cjBuscarVivo(keyword, max) {
+    const token = await getCJToken();
+    const url = `${CJ_API_URL}/product/list?productName=${encodeURIComponent(keyword)}&pageNum=1&pageSize=${max}&sort=orderBySalesHigh`;
+    const r = await fetch(url, { headers: { 'CJ-Access-Token': token } });
+    const q = await r.json();
+    const out = [];
+    for (const p of ((q && q.data && q.data.list) || [])) {
+        const pid = String((p && p.pid) || '');
+        const costo = aeNumero(p && p.sellPrice);
+        const nombre = String((p && p.productNameEn) || '').trim();
+        const img = String((p && p.productImage) || '');
+        if (!pid || !nombre || !img || Number.isNaN(costo) || costo <= 0) continue;
+        out.push({
+            pid, nombre: nombre.slice(0, 90), costoUsd: Math.round(costo * 100) / 100,
+            envioUsd: null, metodo: 'cat1', img, url: '', ventas: 0
+        });
+    }
+    return out;
+}
+
+app.post('/admin-buscar-vivo', verificarAdminOClave, async (req, res) => {
+    try {
+        const fuente = String((req.body && req.body.fuente) || 'todos');
+        const keyword = String((req.body && req.body.keyword) || '').trim();
+        const max = Math.min(10, Math.max(4, parseInt((req.body && req.body.max)) || 6));
+        const items = [];
+        const pedirCat1 = fuente === 'cat1' || fuente === 'todos';
+        const pedirCat2 = fuente === 'cat2' || fuente === 'todos';
+        if (pedirCat1) {
+            const kw1 = keyword || VIVO_KEYWORDS_DEFECTO[new Date().getDate() % VIVO_KEYWORDS_DEFECTO.length];
+            try {
+                const its = await cjBuscarVivo(kw1, max);
+                if (its.length) its.forEach(x => { x.prov = 'cat1'; items.push(x); });
+                else items.push({ prov: 'cat1', error: 'sin resultados ahora para "' + kw1.slice(0, 30) + '"' });
+            } catch (eCj) {
+                items.push({ prov: 'cat1', error: String(eCj.message || eCj).slice(0, 120) });
+            }
+        }
+        if (pedirCat2) {
+            const kw2 = keyword || VIVO_KEYWORDS_DEFECTO[(new Date().getDate() + 1) % VIVO_KEYWORDS_DEFECTO.length];
+            if (!AE_KEY || !AE_SECRET) {
+                items.push({ prov: 'cat2', error: 'conector B sin configurar en el servidor' });
+            } else {
+                try {
+                    const tok2 = await aeTokenFresco();
+                    if (!tok2) items.push({ prov: 'cat2', error: 'sin token de autorización del catálogo B' });
+                    else {
+                        const rAE = await aeBuscarInterno(kw2, 1, max);
+                        if (rAE.ok && rAE.items.length) rAE.items.forEach(x => { x.prov = 'cat2'; items.push(x); });
+                        else items.push({ prov: 'cat2', error: String(rAE.error || 'sin resultados').slice(0, 120) });
+                    }
+                } catch (eAe) {
+                    items.push({ prov: 'cat2', error: String(eAe.message || eAe).slice(0, 120) });
+                }
+            }
+        }
+        /* precio sugerido con la misma regla de siempre (envío incluido dentro) */
+        try {
+            await cargarConfigPrecios();
+            for (const x of items) {
+                if (typeof x.costoUsd !== 'number' || x.costoUsd <= 0) continue;
+                const s = calcularPrecioVenta({
+                    costo: x.costoUsd,
+                    envio: (typeof x.envioUsd === 'number' && x.envioUsd > 0) ? x.envioUsd : 0,
+                    margen: configPrecios.margenDefault,
+                    cashback: configPrecios.cashbackDefault
+                });
+                x.precioSugerido = s.precioFinal;
+            }
+        } catch (_eP) { /* sin precios sugeridos si la config falla */ }
+        res.json({ success: true, items, fuente });
+    } catch (e) {
+        console.error('❌ BUSCAR-VIVO:', e.message);
+        res.status(500).json({ success: false, error: String(e.message || e).slice(0, 200) });
     }
 });
 
