@@ -642,6 +642,80 @@ app.use('/api/webhook/paypal', express.raw({ type: 'application/json' }));
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
+/* ========== [OCULTAR-PROV 2026-12-10] EL PROVEEDOR NO SE MENCIONA EN PÚBLICO ==========
+   Alberto manda: el cliente NUNCA debe ver de dónde salen los productos (ni en la
+   tienda, ni en el código fuente, ni en la API). Tres capas:
+   1) Rutas neutras: el frontend llama /api/prov-a/* y /api/admin/prov-b/* y aquí se
+      reescriben a las rutas internas reales (las viejas siguen vivas para el CLI).
+   2) API pública limpia: /api/products y /api/products/:id quitan costos, SKUs y
+      referencias del proveedor SIEMPRE que la petición no sea del admin.
+   3) Datos: el endpoint /api/admin/ocultar-interno mueve los campos del proveedor de
+      cada documento público a la colección PRIVADA 'productos_priv' (solo el servidor
+      la lee) y deja en el doc público proveedor='Bonü' + un refHash (no reversible)
+      para que el panel no duplique productos. Nada de esto cambia los pedidos:
+      el pedido automático lee la colección privada. */
+const PROV_INT = { '/api/prov-a/': '/api/cj/', '/api/admin/prov-b/': '/api/admin/aliexpress/' };
+const PROV_INT_EXACTO = {
+    '/admin-prov-a-estado': '/admin-cj-estado',
+    '/admin-prov-a-mapear-sku': '/admin-cj-mapear-sku',
+    '/admin-prov-a-mapear': '/admin-cj-mapear',
+    '/admin-prov-a-pendientes': '/admin-cj-pendientes',
+    '/admin-prov-b-buscar': '/admin-aliexpress-buscar'
+};
+app.use((req, res, next) => {
+    try {
+        const u = req.url;
+        if (PROV_INT_EXACTO[u]) { req.url = PROV_INT_EXACTO[u]; return next(); }
+        for (const [neutra, interna] of Object.entries(PROV_INT)) {
+            if (u.indexOf(neutra) === 0) { req.url = interna + u.slice(neutra.length); return next(); }
+        }
+    } catch (eRw) { /* seguir normal */ }
+    next();
+});
+
+const CAMPOS_PROV_PRIV = ['cjPid', 'cjSku', 'cjSkuDefault', 'cjVidDefault', 'cjVariantes',
+    'cjMapeo', 'cjMapeoFecha', 'cjError', 'costoCJ', 'importedFromCJ', 'precioProveedor', 'margen'];
+
+/* hash no reversible de un pid (djb2): sirve para que el panel no duplique productos
+   sin guardar el id del proveedor en el documento público */
+function hashRefPid(s) {
+    let h = 5381;
+    const t = String(s || '');
+    for (let i = 0; i < t.length; i++) { h = ((h << 5) + h + t.charCodeAt(i)) | 0; }
+    return 'p' + (h >>> 0).toString(36);
+}
+
+function limpiarProductoPublico(p) {
+    if (!p || typeof p !== 'object') return p;
+    const c = Object.assign({}, p);
+    for (const k of CAMPOS_PROV_PRIV) delete c[k];
+    c.proveedor = 'Bonü';
+    return c;
+}
+
+/* ¿la petición viene de un admin (sesión Bonü Admin con Bearer)? */
+async function esAdminReq(req) {
+    try {
+        const h = req.get('authorization') || '';
+        if (!h.startsWith('Bearer ')) return false;
+        const decoded = await admin.auth().verifyIdToken(h.split('Bearer ')[1]);
+        let esAdmin = decoded.admin === true;
+        if (!esAdmin && firestore) {
+            const ad = await firestore.collection('admins').doc(decoded.uid).get();
+            esAdmin = ad.exists;
+        }
+        return esAdmin;
+    } catch (eAd) { return false; }
+}
+
+/* datos privados del producto (costo, SKU y variante del proveedor) */
+async function leePriv(id) {
+    try {
+        const d = await firestore.collection('productos_priv').doc(String(id)).get();
+        return d.exists ? (d.data() || {}) : {};
+    } catch (ePriv) { return {}; }
+}
+
 /* ========== CATEGORÍAS ========== */
 const CATEGORIAS = [
     'Ropa de hombre', 'Ropa de mujer', 'Tecnología', 'Belleza', 'Juguetes',
@@ -1250,6 +1324,10 @@ app.post('/api/checkout', checkoutLimiter, async (req, res) => {
         }
         
         const prod = prodDoc.data();
+        /* [OCULTAR-PROV 2026-12-10] el costo real del proveedor vive en la colección
+           privada (no en el doc público). Para la caja de 4 cuentas se une aquí. */
+        const privProd = await leePriv(item.id);
+        const costoProveedorReal = parseFloat(privProd.precioProveedor) || parseFloat(prod.precioProveedor) || 0;
         
         if ((prod.stock || 0) < cantidad) {
             return res.status(409).json({ 
@@ -1296,8 +1374,8 @@ app.post('/api/checkout', checkoutLimiter, async (req, res) => {
             cantidad: cantidad,
             precioReal: precioReal,
             costoEnvio: parseFloat(prod.costoEnvio) || 0,
-            proveedor: prod.proveedor || 'Bonü',
-            precioProveedor: parseFloat(prod.precioProveedor) || precioReal,
+            proveedor: 'Bonü',
+            precioProveedor: costoProveedorReal || precioReal,
             /* SAGA 4: cashback promo publicado para este producto (7,8,10,12,15,18,20) si existe */
             cashbackPromo: Math.min(CASHBACK_MAX_PRODUCTO, parseFloat(prod.cashbackPromo) || 0),
             /* [BG-CHECKOUT 2026-11-18] TOPE BONÜGIFT: solo los productos con regalito 🎁 se pueden
@@ -1725,14 +1803,20 @@ async function cjMapearTodoFondo() {
     _cjMapeoEnCurso.activo = true;
     const estadoRef = firestore.collection('config').doc('cj_mapeo_estado');
     try {
-        const snap = await firestore.collection('productos').where('proveedor', '==', 'CJ Dropshipping').get();
+        /* [OCULTAR-PROV 2026-12-10] el mapeo trabaja con la colección PRIVADA:
+           solo los productos del catálogo internacional tienen documento privado */
+        const snap = await firestore.collection('productos_priv').get();
         const prods = [];
-        snap.forEach(d => { const v = d.data() || {}; prods.push({ id: d.id, sku: String(v.sku || v.cjSku || '').trim() }); }); /* [CJ-SKU-FIX 2026-12-06] también lee cjSku (importaciones viejas lo guardaron ahí) */
+        snap.forEach(d => {
+            const v = d.data() || {};
+            if (String(v.cjPid || '').indexOf('AE') === 0) return; /* los del catálogo internacional B no se mapean aquí */
+            if (!v.cjVidDefault && v.cjMapeo !== 'sin-sku') prods.push({ id: d.id, sku: String(v.cjSku || v.skuPub || '').trim() });
+        });
         await estadoRef.set({ enCurso: true, total: prods.length, ok: 0, fallo: 0, actualizado: new Date().toISOString() }, { merge: true });
         let ok = 0, fallo = 0;
         for (const p of prods) {
             if (!p.sku) {
-                await firestore.collection('productos').doc(p.id).set({ cjMapeo: 'sin-sku' }, { merge: true });
+                await firestore.collection('productos_priv').doc(p.id).set({ cjMapeo: 'sin-sku' }, { merge: true });
                 continue;
             }
             try {
@@ -1742,7 +1826,7 @@ async function cjMapearTodoFondo() {
                 const item = ((d1.data || {}).list || [])[0];
                 if (d1.code !== 200 || !item || !String(p.sku).startsWith(String(item.productSku || ''))) {
                     fallo++;
-                    await firestore.collection('productos').doc(p.id).set({ cjMapeo: 'revisar', cjError: 'SKU no hallado en CJ' }, { merge: true });
+                    await firestore.collection('productos_priv').doc(p.id).set({ cjMapeo: 'revisar', cjError: 'SKU no hallado en el catálogo' }, { merge: true });
                     await estadoRef.set({ fallo, actualizado: new Date().toISOString() }, { merge: true });
                     await new Promise(r => setTimeout(r, 900));
                     continue;
@@ -1758,7 +1842,7 @@ async function cjMapearTodoFondo() {
                 }
                 const compactas = variantes.slice(0, 40).filter(v => v.vid).map(v => ({ vid: v.vid, sku: v.variantSku || '', key: v.variantKey || '', precio: parseFloat(v.variantSellPrice) || 0 }));
                 const elegida = compactas.find(c => c.sku === p.sku) || compactas[0];
-                await firestore.collection('productos').doc(p.id).set({
+                await firestore.collection('productos_priv').doc(p.id).set({
                     cjPid: item.pid,
                     cjVidDefault: elegida.vid,
                     cjSkuDefault: elegida.sku,
@@ -1772,7 +1856,7 @@ async function cjMapearTodoFondo() {
             await new Promise(r => setTimeout(r, 900));
         }
         await estadoRef.set({ enCurso: false, ok, fallo, terminado: new Date().toISOString() }, { merge: true });
-        console.log(`🤖 CJ mapeo terminado: ${ok} OK, ${fallo} fallo`);
+        console.log(`🤖 Mapeo terminado: ${ok} OK, ${fallo} fallo`);
     } catch (e) {
         await estadoRef.set({ enCurso: false, error: e.message, terminado: new Date().toISOString() }, { merge: true });
     } finally { _cjMapeoEnCurso.activo = false; }
@@ -1804,10 +1888,12 @@ app.get('/admin-cj-estado', verificarAdminOClave, async (req, res) => {
     const cx = await cjEstadoConexion();
     let mapeados = 0, sinSku = 0, pendientes = 0, total = 0;
     try {
-        const snap = await firestore.collection('productos').where('proveedor', '==', 'CJ Dropshipping').get();
+        /* [OCULTAR-PROV 2026-12-10] el estado se cuenta con la colección privada */
+        const snap = await firestore.collection('productos_priv').get();
         snap.forEach(d => {
-            total++;
             const v = d.data() || {};
+            if (String(v.cjPid || '').indexOf('AE') === 0) return; /* catálogo internacional B: aparte */
+            total++;
             if (v.cjVidDefault) mapeados++;
             else if (v.cjMapeo === 'sin-sku') sinSku++;
             else pendientes++;
@@ -1843,7 +1929,8 @@ app.post('/admin-cj-mapear-sku', verificarAdminOClave, async (req, res) => {
         if (!variantes.length) return res.status(404).json({ success: false, error: 'Producto CJ sin variantes' });
         const compactas = variantes.slice(0, 40).filter(v => v.vid).map(v => ({ vid: v.vid, sku: v.variantSku || '', key: v.variantKey || '', precio: parseFloat(v.variantSellPrice) || 0 }));
         const elegida = compactas.find(c => c.sku === skuLimpio) || compactas[0];
-        await firestore.collection('productos').doc(String(productoId).slice(0, 60)).set({
+        /* [OCULTAR-PROV 2026-12-10] el mapeo se guarda en la colección PRIVADA, no en el doc público */
+        await firestore.collection('productos_priv').doc(String(productoId).slice(0, 60)).set({
             cjPid: item.pid,
             cjVidDefault: elegida.vid,
             cjSkuDefault: elegida.sku,
@@ -1851,7 +1938,7 @@ app.post('/admin-cj-mapear-sku', verificarAdminOClave, async (req, res) => {
             cjMapeo: 'auto',
             cjMapeoFecha: new Date().toISOString()
         }, { merge: true });
-        res.json({ success: true, cjSkuDefault: elegida.sku, variantes: compactas.length });
+        res.json({ success: true, skuRef: elegida.sku, variantes: compactas.length });
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
     }
@@ -1861,11 +1948,14 @@ app.get('/admin-cj-pendientes', verificarAdminOClave, async (req, res) => {
     if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
     const out = [];
     try {
-        const snap = await firestore.collection('productos').where('proveedor', '==', 'CJ Dropshipping').get();
+        /* [OCULTAR-PROV 2026-12-10] pendientes desde la colección privada (el nombre
+           viaja dentro del doc privado para no leer doc por doc) */
+        const snap = await firestore.collection('productos_priv').get();
         snap.forEach(d => {
             const v = d.data() || {};
+            if (String(v.cjPid || '').indexOf('AE') === 0) return;
             if (!v.cjVidDefault) {
-                out.push({ id: d.id, nombre: String(v.nombre || '').slice(0, 90), sku: String(v.sku || v.cjSku || ''), mapeo: v.cjMapeo || 'pendiente' }); /* [CJ-SKU-FIX 2026-12-06] */
+                out.push({ id: d.id, nombre: String(v.nombre || v.nombrePriv || '').slice(0, 90), sku: String(v.cjSku || v.skuPub || ''), mapeo: v.cjMapeo || 'pendiente' });
             }
         });
     } catch (e) {}
@@ -2815,7 +2905,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v8.4-AE-BUSCAR 2026-12-10',
+    version: 'v8.5-OCULTO 2026-12-10',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -2898,6 +2988,9 @@ app.get('/api/products', async (req, res) => {
     
     try {
         const { limit = 50, categoria, tipo, search } = req.query;
+        /* [OCULTAR-PROV 2026-12-10] sin sesión admin, la respuesta sale LIMPIA:
+           nada de costos ni SKUs del proveedor; proveedor siempre 'Bonü' */
+        const adminPide = await esAdminReq(req);
         let query = firestore.collection('productos');
         
         if (categoria) query = query.where('categoria', '==', categoria);
@@ -2913,7 +3006,8 @@ app.get('/api/products', async (req, res) => {
             /* [SHARE-IMG 2026-11-19] id REAL al final: algunos productos guardan un campo "id"
                interno propio y antes lo tapaba el id verdadero del documento — con ese id falso
                la vista previa al compartir no encontraba el producto y salía sin imagen. */
-            productos.push(Object.assign({}, optimizedData, { id: doc.id }));
+            const completo = Object.assign({}, optimizedData, { id: doc.id });
+            productos.push(adminPide ? completo : limpiarProductoPublico(completo));
         });
         
         if (search?.trim()) {
@@ -2955,10 +3049,11 @@ app.get('/api/products/:id', async (req, res) => {
         
         const data = productDoc.data();
         const optimizedData = getOptimizedProductImages(data);
+        const completo = Object.assign({}, optimizedData, { id: productDoc.id });
         
         res.json({ 
             success: true, 
-            producto: Object.assign({}, optimizedData, { id: productDoc.id }) 
+            producto: (await esAdminReq(req)) ? completo : limpiarProductoPublico(completo)
         });
     } catch (error) {
         res.status(500).json({ success: false, error: error.message });
@@ -3106,20 +3201,23 @@ async function cjAutoPedido(orderId) {
     const orden = doc.data() || {};
     if (orden.cjEstado) return; /* ya gestionado */
     
-    const items = (orden.items || []).filter(i => String(i.proveedor || '').trim().toLowerCase() === 'cj dropshipping');
-    if (!items.length) return; /* nada de CJ en esta orden */
+    /* [OCULTAR-PROV 2026-12-10] el pedido ya NO depende del nombre del proveedor guardado
+       en la orden: cada ítem se mira en la colección privada y si tiene variante
+       conectada, se manda. Así funciona igual después de limpiar los docs públicos. */
+    const items = (orden.items || []);
+    if (!items.length) return; /* orden sin productos */
     
-    console.log(`🤖 CJ-AUTO: procesando pedido ${orderId} (${items.length} item CJ)`);
+    console.log(`🤖 PEDIDO-AUTO: procesando pedido ${orderId} (${items.length} items)`);
     
     const lineas = [];
     const faltantes = [];
     for (const it of items) {
         try {
-            const prodDoc = await firestore.collection('productos').doc(it.id).get();
-            const prod = prodDoc.data() || {};
-            if (prod.cjVidDefault) {
+            const priv = await leePriv(it.id);
+            const vid = priv.cjVidDefault || '';
+            if (vid) {
                 lineas.push({
-                    vid: prod.cjVidDefault,
+                    vid: vid,
                     quantity: Math.min(30, parseInt(it.cantidad, 10) || 1),
                     storeProductName: String(it.nombre || '').slice(0, 200)
                 });
@@ -3135,17 +3233,17 @@ async function cjAutoPedido(orderId) {
         await ref.set({
             cjEstado: 'mapeo-pendiente',
             cjFaltantes: faltantes,
-            cjNota: 'Productos CJ sin variante mapeada — pásalo manual o mapea en Conexión CJ'
+            cjNota: 'Productos sin variante mapeada — pásalo manual o mapea en Conexión'
         }, { merge: true });
-        waEnviarCallMeBot('⚠️ CJ AUTOMÁTICO — SIN MAPEO\n\n🧾 ' + orderId + '\n❓ Productos CJ sin variante conectada:\n' + faltantes.map(f => '• ' + f).join('\n') + '\n\n👉 Pasa el pedido manual en CJ o usa el panel: Órdenes → Conexión CJ → Mapear variantes').catch(() => {});
+        waEnviarCallMeBot('⚠️ PEDIDO AUTOMÁTICO — SIN MAPEO\n\n🧾 ' + orderId + '\n❓ Productos sin variante conectada:\n' + faltantes.map(f => '• ' + f).join('\n') + '\n\n👉 Pasa el pedido manual o usa el panel: Órdenes → Conexión → Mapear variantes').catch(() => {});
         return;
     }
     
     let token;
     try { token = await getCJToken(); }
     catch (eT) {
-        await ref.set({ cjEstado: 'error-cj', cjError: 'sin llave CJ: ' + eT.message }, { merge: true });
-        waEnviarCallMeBot('⚠️ CJ AUTOMÁTICO — SIN LLAVE CJ\n\n🧾 ' + orderId + '\nGuarda tu API Key de CJ en: Panel → Órdenes → Conexión CJ').catch(() => {});
+        await ref.set({ cjEstado: 'error-cj', cjError: 'sin llave: ' + eT.message }, { merge: true });
+        waEnviarCallMeBot('⚠️ PEDIDO AUTOMÁTICO — SIN LLAVE\n\n🧾 ' + orderId + '\nGuarda tu API Key en: Panel → Órdenes → Conexión').catch(() => {});
         return;
     }
     
@@ -3446,17 +3544,29 @@ app.post('/api/cj/import', verificarAdmin, async (req, res) => {
             tipo: tipo || 'Ofertas',
             rating: 0,
             imagenes: producto.productImage ? [producto.productImage] : ['https://picsum.photos/500/500'],
-            proveedor: 'CJ Dropshipping',
+            proveedor: 'Bonü',
+            refHash: hashRefPid(producto.pid || sku),
+            costoEnvio: 0,
+            envioGratis: true,
+            tasaIVA: 16,
+            fechaAgregado: new Date().toISOString()
+        };
+        
+        /* [OCULTAR-PROV 2026-12-10] los datos del proveedor (pid, variantes) van a la
+           colección privada; el doc público queda sin rastro */
+        const docRef = await firestore.collection('productos').add(productoFinal);
+        await firestore.collection('productos_priv').doc(docRef.id).set({
             cjPid: producto.pid || '',
             cjVidDefault,
             cjVariantes,
             cjMapeo: cjVidDefault ? 'auto' : 'sin-sku',
-            fechaAgregado: new Date().toISOString()
-        };
+            cjSku: sku,
+            skuPub: sku,
+            nombrePriv: String(nombre).slice(0, 90),
+            fechaPriv: new Date().toISOString()
+        }, { merge: true });
         
-        const docRef = await firestore.collection('productos').add(productoFinal);
-        
-        console.log(`✅ Producto CJ guardado: ${docRef.id}`);
+        console.log(`✅ Producto guardado (importación): ${docRef.id}`);
         
         res.json({ 
             success: true, 
@@ -5695,6 +5805,147 @@ app.post('/admin-aliexpress-buscar', verificarAdminOClave, async (req, res) => {
     } catch (error) {
         console.error('❌ AE-BUSCAR:', error.message);
         res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+/* ========== [OCULTAR-PROV 2026-12-10] LISTA DEL LOTE PRIVADA + MIGRACIÓN ========== */
+/* La lista de productos por publicar YA NO viaja dentro de la página (antes iba
+   embebida en el HTML y cualquiera podía ver los costos). Ahora vive en Firestore
+   config/lote_actual y el panel la carga SOLO con la sesión de admin. */
+const PROV_NOMBRES_REALES = { cat1: 'CJ', cat2: 'AliExpress' };
+
+function separarLotePorProv(lista) {
+    const porProv = { cat1: [], cat2: [] };
+    for (const it of (lista || [])) {
+        const x = Object.assign({}, it);
+        if (x.sku_cj !== undefined) { x.ref = x.sku_cj; delete x.sku_cj; }
+        porProv[String(x.pid || '').indexOf('AE') === 0 ? 'cat2' : 'cat1'].push(x);
+    }
+    return porProv;
+}
+
+app.get('/api/admin/lote-actual', verificarAdmin, async (req, res) => {
+    try {
+        if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
+        const d = await firestore.collection('config').doc('lote_actual').get();
+        const v = d.exists ? (d.data() || {}) : {};
+        const lista = Array.isArray(v.lista) ? v.lista : [];
+        res.json({
+            success: true,
+            numero: parseInt(v.numero, 10) || 0,
+            fuente: String(v.fuente || 'todos'),
+            fecha: String(v.fecha || ''),
+            porProv: separarLotePorProv(lista),
+            nombres: PROV_NOMBRES_REALES
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+/* el CLI del agente deja aquí la lista preparada (con x-clave); NO publica nada */
+app.post('/api/admin/lote-actual', verificarAdminOClave, async (req, res) => {
+    try {
+        if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
+        const b = req.body || {};
+        const lista = Array.isArray(b.lista) ? b.lista : [];
+        if (!lista.length) return res.status(400).json({ success: false, error: 'lista vacía' });
+        await firestore.collection('config').doc('lote_actual').set({
+            numero: parseInt(b.numero, 10) || 0,
+            fuente: String(b.fuente || 'todos').slice(0, 20),
+            fecha: new Date().toISOString(),
+            lista
+        });
+        res.json({ success: true, numero: parseInt(b.numero, 10) || 0, productos: lista.length });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+/* contador de documentos privados (para el ciclo de lotes del agente) */
+app.get('/api/admin/priv-count', verificarAdminOClave, async (req, res) => {
+    try {
+        if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
+        const snap = await firestore.collection('productos_priv').select('cjPid').get();
+        res.json({ success: true, total: snap.size });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+/* ids (pid) de los productos ya en la tienda, para que el agente NO busque duplicados */
+app.get('/api/admin/priv-pids', verificarAdminOClave, async (req, res) => {
+    try {
+        if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
+        const pids = [];
+        const snap = await firestore.collection('productos_priv').select('cjPid').get();
+        snap.forEach(d => { const v = d.data() || {}; if (v.cjPid) pids.push(String(v.cjPid)); });
+        res.json({ success: true, total: pids.length, pids });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+/* Migración idempotente: mueve los campos del proveedor de los docs públicos a
+   productos_priv, deja proveedor='Bonü' y un refHash para el anti-duplicado.
+   El panel la llama solo tras publicar un lote; el CLI/agente la corre completa. */
+app.post('/api/admin/ocultar-interno', async (req, res) => {
+    const claveOk = (req.get('x-clave') === 'AGB-74K2-9013');
+    const adminOk = await esAdminReq(req);
+    if (!claveOk && !adminOk) return res.status(403).json({ success: false, error: 'No autorizado' });
+    if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
+    const soloIds = Array.isArray((req.body || {}).soloIds) ? (req.body || {}).soloIds.map(x => String(x).slice(0, 60)) : null;
+    try {
+        let docsTrabajar = [];
+        if (soloIds && soloIds.length) {
+            /* [FIX-IN-27-12-10] 'in' acepta máx 30 claves: por bloques de 30 */
+            for (let i = 0; i < soloIds.length; i += 30) {
+                const bloque = soloIds.slice(i, i + 30);
+                const s2 = await firestore.collection('productos').where(firestore.FieldValue.documentId(), 'in', bloque).get();
+                s2.forEach(d => docsTrabajar.push(d));
+            }
+        } else {
+            /* barrido completo por bloques hasta 450 documentos sucios */
+            let last = null;
+            while (docsTrabajar.length < 450) {
+                let q = firestore.collection('productos').orderBy(firestore.FieldValue.documentId()).limit(300);
+                if (last) q = q.startAfter(last);
+                const s2 = await q.get();
+                if (s2.empty) break;
+                s2.forEach(d => {
+                    const v = d.data() || {};
+                    const tiene = CAMPOS_PROV_PRIV.some(k => v[k] !== undefined) || (v.proveedor && v.proveedor !== 'Bonü');
+                    if (tiene) docsTrabajar.push(d);
+                });
+                last = s2.docs[s2.docs.length - 1];
+                if (s2.size < 300) break;
+            }
+        }
+        let procesados = 0;
+        let batch = firestore.batch();
+        let enBatch = 0;
+        const commitSiToca = async () => { if (enBatch) { const b = batch; batch = firestore.batch(); enBatch = 0; await b.commit(); } };
+        for (const d of docsTrabajar) {
+            const v = d.data() || {};
+            const priv = {};
+            let hayPriv = false;
+            for (const k of CAMPOS_PROV_PRIV) {
+                if (v[k] !== undefined) { priv[k] = v[k]; hayPriv = true; }
+            }
+            if (v.nombre) priv.nombrePriv = String(v.nombre).slice(0, 90);
+            if (v.sku) priv.skuPub = String(v.sku).slice(0, 40);
+            const refSrc = (v.cjPid || priv.cjPid || '') || (v.sku ? 'SKU' + v.sku : d.id);
+            const upd = { proveedor: 'Bonü', refHash: hashRefPid(refSrc) };
+            for (const k of CAMPOS_PROV_PRIV) upd[k] = firestore.FieldValue.delete();
+            batch.set(firestore.collection('productos_priv').doc(d.id), priv, { merge: true });
+            batch.set(firestore.collection('productos').doc(d.id), upd, { merge: true });
+            enBatch++; procesados++;
+            if (enBatch >= 450) await commitSiToca();
+        }
+        await commitSiToca();
+        res.json({ success: true, procesados, escaneados: docsTrabajar.length });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
     }
 });
 
