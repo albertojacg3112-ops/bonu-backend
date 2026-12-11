@@ -1679,7 +1679,6 @@ let finalizarOrden = async (checkoutToken, paymentMethod, paymentId, payerEmail 
     });
     
     await batch.commit();
-    invalidarCacheProductos();
     
     await processedRef.set({ 
         orderId, 
@@ -2040,14 +2039,11 @@ app.get('/', (req, res) => res.json({
     timestamp: new Date().toISOString()
 }));
 
-app.get('/health', (req, res) => {
-    try { flashAutoPing(); } catch (eF) { /* el llenado Flash no tumba el ping */ }
-    res.json({ 
-        status: 'healthy', 
-        firestore: !!firestore, 
-        timestamp: Date.now() 
-    });
-});
+app.get('/health', (req, res) => res.json({ 
+    status: 'healthy', 
+    firestore: !!firestore, 
+    timestamp: Date.now() 
+}));
 
 /* ========== [CORREO BONUGIFT 2026-11-09] Envío del correo del código ========== */
 const BONUGIFT_IMG_CORREO = 'https://i.ibb.co/wZXNvvXy/bonugift-1000-correo.jpg';
@@ -2979,7 +2975,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v8.7-CACHE-FLASH200 2026-12-11',
+    version: 'v8.5.4-LIMPIEZA 2026-12-11',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -3055,23 +3051,6 @@ app.post('/api/verify-stock', async (req, res) => {
 });
 
 /* ========== PRODUCTOS PÚBLICOS ========== */
-/* ========== [CACHE-PRODUCTOS 2026-12-11] cuota de Firebase ==========
-   El plan gratis de Firestore da 50,000 lecturas al día. Antes, CADA visita a
-   la tienda leía hasta 3,000 documentos (el frontend pide /api/products?limit=3000)
-   y la cuota se agotaba el mismo día: la tienda se quedaba sin productos hasta
-   el reinicio de la cuota (~2 AM hora México).
-   Ahora la lista de productos vive hasta 1 hora en la memoria del servidor: las
-   visitas leen de memoria (0 lecturas de Firebase) y Firebase solo se consulta
-   cada hora O en cuanto cambia un producto (alta, cambio, baja, stock: todo
-   invalida la cache al momento, así la tienda siempre muestra los cambios).
-   No guarda datos privados: la vista de admin sigue consultando en vivo. */
-const CACHE_PRODUCTOS = { datos: new Map(), TTL: 60 * 60 * 1000, invalidadaEn: 0 };
-function invalidarCacheProductos() {
-    CACHE_PRODUCTOS.invalidadaEn = Date.now();
-    CACHE_PRODUCTOS.datos.clear();
-    console.log('[CACHE-PRODUCTOS] invalidada (cambio en productos)');
-}
-
 app.get('/api/products', async (req, res) => {
     if (!firestore) {
         return res.status(500).json({ success: false, error: 'Firestore no disponible' });
@@ -3082,36 +3061,24 @@ app.get('/api/products', async (req, res) => {
         /* [OCULTAR-PROV 2026-12-10] sin sesión admin, la respuesta sale LIMPIA:
            nada de costos ni SKUs del proveedor; proveedor siempre 'Bonü' */
         const adminPide = await esAdminReq(req);
-        /* [CACHE-PRODUCTOS 2026-12-11] solo se cachea la vista PÚBLICA (la que
-           usa la tienda). Las sesiones admin van en vivo: el panel siempre ve
-           los cambios al instante. */
-        const clave = [parseInt(limit) || 50, categoria || '', tipo || '', adminPide ? 'admin' : 'publico'].join('|');
-        const ahoraCache = Date.now();
-        let productos = null;
-        const entrada = adminPide ? null : (CACHE_PRODUCTOS.datos.get(clave) || null);
-        if (entrada && entrada.ts > CACHE_PRODUCTOS.invalidadaEn && (ahoraCache - entrada.ts) < CACHE_PRODUCTOS.TTL) {
-            productos = entrada.lista.slice();
-        } else {
-            let query = firestore.collection('productos');
-            
-            if (categoria) query = query.where('categoria', '==', categoria);
-            if (tipo) query = query.where('tipo', '==', tipo);
-            
-            const snapshot = await query.limit(parseInt(limit)).get();
-            productos = [];
-            
-            snapshot.forEach(doc => {
-                const data = doc.data();
-                // Optimizar imágenes con Cloudinary
-                const optimizedData = getOptimizedProductImages(data);
-                /* [SHARE-IMG 2026-11-19] id REAL al final: algunos productos guardan un campo "id"
-                   interno propio y antes lo tapaba el id verdadero del documento — con ese id falso
-                   la vista previa al compartir no encontraba el producto y salía sin imagen. */
-                const completo = Object.assign({}, optimizedData, { id: doc.id });
-                productos.push(adminPide ? completo : limpiarProductoPublico(completo));
-            });
-            if (!adminPide) CACHE_PRODUCTOS.datos.set(clave, { ts: ahoraCache, lista: productos });
-        }
+        let query = firestore.collection('productos');
+        
+        if (categoria) query = query.where('categoria', '==', categoria);
+        if (tipo) query = query.where('tipo', '==', tipo);
+        
+         const snapshot = await query.limit(parseInt(limit)).get();
+        let productos = [];
+        
+        snapshot.forEach(doc => {
+            const data = doc.data();
+            // Optimizar imágenes con Cloudinary
+            const optimizedData = getOptimizedProductImages(data);
+            /* [SHARE-IMG 2026-11-19] id REAL al final: algunos productos guardan un campo "id"
+               interno propio y antes lo tapaba el id verdadero del documento — con ese id falso
+               la vista previa al compartir no encontraba el producto y salía sin imagen. */
+            const completo = Object.assign({}, optimizedData, { id: doc.id });
+            productos.push(adminPide ? completo : limpiarProductoPublico(completo));
+        });
         
         if (search?.trim()) {
             const s = search.toLowerCase();
@@ -3678,7 +3645,6 @@ app.post('/api/cj/import', verificarAdmin, async (req, res) => {
         }, { merge: true });
         
         console.log(`✅ Producto guardado (importación): ${docRef.id}`);
-        invalidarCacheProductos();
         
         res.json({ 
             success: true, 
@@ -3808,7 +3774,6 @@ app.post('/api/tvcmall/import', verificarAdmin, async (req, res) => {
         };
         
         const docRef = await firestore.collection('productos').add(productoFinal);
-        invalidarCacheProductos();
         
         res.json({ 
             success: true, 
@@ -3926,7 +3891,6 @@ app.post('/api/sunsky/import', verificarAdmin, async (req, res) => {
         };
         
         const docRef = await firestore.collection('productos').add(productoFinal);
-        invalidarCacheProductos();
         
         res.json({ 
             success: true, 
@@ -4693,7 +4657,6 @@ app.post('/api/admin/inventory/movement', verificarAdmin, async (req, res) => {
         }
         
         await productRef.update({ stock: newStock });
-        invalidarCacheProductos();
         
         await firestore.collection('inventoryMovements').add({
             productId,
@@ -4964,7 +4927,6 @@ app.patch('/api/admin/productos/:id', verificarAdmin, async (req, res) => {
             ...req.body, 
             fechaActualizacion: new Date().toISOString() 
         });
-        invalidarCacheProductos();
         
         res.json({ success: true, mensaje: 'Producto actualizado' });
     } catch (error) { 
@@ -4979,7 +4941,6 @@ app.delete('/api/admin/productos/:id', verificarAdmin, async (req, res) => {
     
     try {
         await firestore.collection('productos').doc(req.params.id).delete();
-        invalidarCacheProductos();
         res.json({ success: true, mensaje: 'Producto eliminado' });
     } catch (error) { 
         res.status(500).json({ success: false, error: error.message }); 
@@ -6205,7 +6166,6 @@ app.post('/api/admin/ocultar-interno', async (req, res) => {
             if (enBatch >= 450) await commitSiToca();
         }
         await commitSiToca();
-        invalidarCacheProductos();
         res.json({ success: true, procesados, escaneados: docsTrabajar.length });
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
@@ -6326,7 +6286,6 @@ app.post('/api/admin/precios/aplicar-masivo', verificarAdmin, async (req, res) =
             ip: req.ip
         });
     } catch (_) { /* la auditoría no debe romper la respuesta */ }
-    invalidarCacheProductos();
     res.json({ success: true, margen: m, cashback: cb, actualizados: ok, fallidos: resultados.length - ok, resultados });
 });
 
@@ -7016,537 +6975,6 @@ app.get('/admin-frontend-despliegues', async (req, res) => {
 });
 /* ========== FIN [HOSTING-DEPLOY 2026-12-04-R2] ========== */
 
-/* ============================================================
-   ========== [FLASH-200 2026-12-11] SECCION FLASH EXCLUSIVA ==========
-   Pedido textual de Alberto: «pon prioridad de buscar juguetes, audifonos,
-   maquillajes, ropa, gorras, lentes, joyeria, accesorios, gadget de cocina,
-   libros de colorear, cosas para niñas, cosas para niños, juguetes para niñas,
-   juguetes para niños, juguetes para bebes, accesorios para mascotas entre otros».
-
-   REGLAS DE LA CASA que aquí se aplican SIEMPRE:
-   - FLASH solo productos MENORES a $120 MXN ya con la fórmula de siempre
-     (calcularPrecioVenta + dólar mínimo $20). Si no cumple, NO entra.
-   - PRIMERO se llenan 100 de AliExpress (buscador AEFIX real) y DESPUÉS
-     100 de CJ Dropshipping (API propia), en ese orden exacto.
-   - Variedad: cada tanda usa UNA palabra de la lista priorizada, las
-     categorías rotan y NUNCA se repite un producto (sku + refHash + nombre,
-     comparado contra TODA la tienda, no solo contra Flash).
-   - Categoría: SIEMPRE oficial (normalizarCategoriaOficial) — antecedente
-     permanente de la limpieza 2026-12-11.
-   - Sin imágenes genéricas: solo la foto real del proveedor (https, sin
-     placehold/picsum/noimage). Sin foto real, NO entra.
-   - Tandas: el trabajo se hace en tandas pequeñas para no tumbar al servidor
-     gratis de Render. Cualquier ping de vida (/health o el auto-ping de cada
-     10 min) dispara la siguiente tanda si toca. También se puede forzar con
-     POST /admin-flash-tanda y ver el avance con GET /admin-flash-estado
-     (headers: x-clave).
-   - Limpieza al arrancar: los Flash viejos con precio >= $120 se eliminan
-     (regla de la casa: en FLASH todo cuesta MENOS de $120 MXN).
-   ============================================================ */
-const FLASH_DOC = 'flash_200';
-const FLASH_OBJETIVO = { AE: 100, CJ: 100 };
-const FLASH_PRECIO_MAX = 120;        /* regla de la casa */
-const FLASH_COSTO_USD_MAX = 3.9;     /* con la fórmula de siempre da menos de $120 */
-const FLASH_COSTO_USD_MIN = 0.30;    /* piso para no meter chatarra de centavos */
-const FLASH_MAX_POR_TANDA = 20;   /* tandas mas grandes: menos tandas, menos lecturas */
-const FLASH_VUELTAS_MAX = 4;         /* vueltas a la lista antes de declarar máximo alcanzado */
-const FLASH_PAUSA_ENTRE_PINGS = 5 * 60 * 1000; /* mínimo entre tandas automáticas (5 min) */
-let flashEnMarcha = false;
-let flashUltimoIntento = 0;
-let flashBorradosViejos = 0;
-
-/* Lista priorizada EXACTA que pidió Alberto (primero sus palabras, después
-   «entre otros»). Las APIs buscan mejor en inglés; la etiqueta es la palabra
-   de Alberto y la cat es la categoría oficial donde debe caer. */
-const FLASH_KW = [
-    { kwAE: 'toy',              kwCJ: 'toy',              cat: 'Juguetes',                et: 'juguetes' },
-    { kwAE: 'wireless earphone',kwCJ: 'bluetooth earphone',cat: 'Gadgets y bocinas',      et: 'audifonos' },
-    { kwAE: 'makeup set',       kwCJ: 'makeup',           cat: 'Belleza y maquillajes',   et: 'maquillajes' },
-    { kwAE: 'women top',        kwCJ: 'women top',        cat: 'Ropa de mujer',           et: 'ropa' },
-    { kwAE: 'baseball cap',     kwCJ: 'baseball cap',     cat: 'Lentes y gorras',         et: 'gorras' },
-    { kwAE: 'sunglasses',       kwCJ: 'sunglasses',       cat: 'Lentes y gorras',         et: 'lentes' },
-    { kwAE: 'jewelry set',      kwCJ: 'jewelry',          cat: 'Joyería y relojes',       et: 'joyeria' },
-    { kwAE: 'phone case',       kwCJ: 'phone case',       cat: 'Celulares y Accesorios',  et: 'accesorios' },
-    { kwAE: 'kitchen gadget',   kwCJ: 'kitchen gadget',   cat: 'Gadgets de cocina',       et: 'gadget de cocina' },
-    { kwAE: 'coloring book',    kwCJ: 'coloring book',    cat: 'Libros y cursos',         et: 'libros de colorear' },
-    { kwAE: 'girls hair accessories', kwCJ: 'girls accessories', cat: 'Ropa de niños',     et: 'cosas para niñas' },
-    { kwAE: 'boys accessories', kwCJ: 'boys accessories', cat: 'Ropa de niños',           et: 'cosas para niños' },
-    { kwAE: 'doll toy',         kwCJ: 'doll',             cat: 'Juguetes',                et: 'juguetes para niñas' },
-    { kwAE: 'toy car kids',     kwCJ: 'toy car',          cat: 'Juguetes',                et: 'juguetes para niños' },
-    { kwAE: 'baby toy',         kwCJ: 'baby toy',         cat: 'Juguetes',                et: 'juguetes para bebes' },
-    { kwAE: 'pet accessories',  kwCJ: 'pet accessories',  cat: 'Accesorios para mascotas',et: 'accesorios para mascotas' },
-    { kwAE: 'plush toy',        kwCJ: 'plush',            cat: 'Peluches',                et: 'peluches' },
-    { kwAE: 'mini backpack',    kwCJ: 'backpack',         cat: 'Bolsas',                  et: 'mochilas' },
-    { kwAE: 'led night light',  kwCJ: 'night light',      cat: 'Luces y lámparas',        et: 'luces' },
-    { kwAE: 'men tshirt',       kwCJ: 'men t-shirt',      cat: 'Ropa de hombre',          et: 'ropa de hombre' },
-    { kwAE: 'hair accessories', kwCJ: 'hair accessories', cat: 'Accesorios de mujer',     et: 'accesorios de mujer' },
-    { kwAE: 'stationery set',   kwCJ: 'stationery',       cat: 'Papelería y oficina',     et: 'papeleria' },
-    { kwAE: 'storage organizer',kwCJ: 'storage box',      cat: 'Hogar y jardín',          et: 'hogar' },
-    { kwAE: 'resistance band',  kwCJ: 'resistance band',  cat: 'Equipo de gym',           et: 'gym' },
-    { kwAE: 'wrist watch',      kwCJ: 'wrist watch',      cat: 'Joyería y relojes',       et: 'relojes' }
-];
-
-function flashLimpiaNombre(n) {
-    return String(n || '').toLowerCase()
-        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-        .replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ').slice(0, 90);
-}
-
-function flashLimpiaHtml(x) {
-    return String(x || '').replace(/<[^>]*>/g, ' ')
-        .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&')
-        .replace(/\s+/g, ' ').trim();
-}
-
-async function flashLeeEstado() {
-    const d = await firestore.collection('config').doc(FLASH_DOC).get();
-    const v = d.exists ? (d.data() || {}) : {};
-    return {
-        AE: parseInt(v.AE, 10) || 0,
-        CJ: parseInt(v.CJ, 10) || 0,
-        iAE: parseInt(v.iAE, 10) || 0,
-        iCJ: parseInt(v.iCJ, 10) || 0,
-        vueltasAE: parseInt(v.vueltasAE, 10) || 0,
-        vueltasCJ: parseInt(v.vueltasCJ, 10) || 0,
-        secosAE: parseInt(v.secosAE, 10) || 0,
-        secosCJ: parseInt(v.secosCJ, 10) || 0,
-        paradoAE: !!v.paradoAE,
-        paradoCJ: !!v.paradoCJ,
-        listo: !!v.listo,
-        sembrado: !!v.sembrado,
-        hashes: Array.isArray(v.hashes) ? v.hashes : [],
-        nombres: Array.isArray(v.nombres) ? v.nombres : [],
-        fechaInicio: v.fechaInicio || '',
-        ultimaTanda: v.ultimaTanda || ''
-    };
-}
-
-async function flashGuardaEstado(est) {
-    await firestore.collection('config').doc(FLASH_DOC).set(est, { merge: true });
-}
-
-/* Precio Flash con LA FÓRMULA DE SIEMPRE: costo USD -> MXN (dólar mínimo $20)
-   -> calcularPrecioVenta con el margen y el cashback que Alberto tiene en su
-   configuración. Devuelve el precioFinal ya redondeado a .99 */
-async function flashPrecioMxn(costoUsd, envioUsd) {
-    const tasa = await cjTasaUsdMxn();
-    const costoMxn = ((parseFloat(costoUsd) || 0) + (parseFloat(envioUsd) > 0 ? parseFloat(envioUsd) : 0)) * tasa;
-    const r = calcularPrecioVenta({
-        costo: costoMxn,
-        margen: configPrecios.margenDefault,
-        cashback: configPrecios.cashbackDefault
-    });
-    return r.precioFinal;
-}
-
-/* Regla de la casa: en FLASH todo cuesta MENOS de $120 MXN. Los Flash viejos
-   que quedaron caros se eliminan al arrancar. */
-async function flashLimpiezaFlashViejos() {
-    if (!firestore) return 0;
-    const q = await firestore.collection('productos').where('tipo', '==', 'Flash').get();
-    const borrar = [];
-    q.forEach(d => {
-        const v = d.data() || {};
-        if ((parseFloat(v.precioFinal) || 0) >= FLASH_PRECIO_MAX) borrar.push(d.id);
-    });
-    for (let i = 0; i < borrar.length; i += 400) {
-        const bloque = borrar.slice(i, i + 400);
-        const batch = firestore.batch();
-        bloque.forEach(id => batch.delete(firestore.collection('productos').doc(id)));
-        await batch.commit();
-    }
-    flashBorradosViejos += borrar.length;
-    return borrar.length;
-}
-
-/* Todo lo que YA está en la tienda (cualquier tipo) para no repetir ni un
-   producto: refHash + sku + nombre normalizado. */
-async function flashUsadosDeLaTienda(hashes, nombres) {
-    let last = null;
-    for (let i = 0; i < 8; i++) {
-        let q = firestore.collection('productos').select('refHash', 'sku', 'nombre').limit(300);
-        if (last) q = q.startAfter(last);
-        const s = await q.get();
-        if (s.empty) break;
-        s.forEach(d => {
-            const v = d.data() || {};
-            if (v.refHash) hashes.add(String(v.refHash));
-            if (v.sku) hashes.add('SKU:' + String(v.sku).slice(0, 40));
-            const nl = flashLimpiaNombre(v.nombre);
-            if (nl) nombres.add(nl);
-        });
-        last = s.docs[s.docs.length - 1];
-        if (s.size < 300) break;
-    }
-}
-
-/* UNA tanda de AliExpress (buscador AEFIX real): 1 palabra priorizada, y de
-   esa palabra SOLO entran los que cumplen la fórmula y cuestan menos de $120 */
-async function flashTandaAE(est, hashes, nombres) {
-    if (est.AE >= FLASH_OBJETIVO.AE) return { publicados: 0 };
-    if (est.paradoAE) return { publicados: 0, nota: 'maximo alcanzado' };
-    if (!AE_KEY || !AE_SECRET) return { publicados: 0, nota: 'catalogo AliExpress sin configurar' };
-    const tok = await aeTokenFresco();
-    if (!tok) return { publicados: 0, nota: 'sin token AliExpress' };
-    const idx = est.iAE % FLASH_KW.length;
-    const kw = FLASH_KW[idx];
-    const pageNum = 1 + Math.floor(est.iAE / FLASH_KW.length);
-    let publicados = 0, nota = '';
-    try {
-        const r = await aeBuscarInterno(kw.kwAE, pageNum, 30);
-        if (r.ok && r.items.length) {
-            for (const it of r.items) {
-                if (est.AE + publicados >= FLASH_OBJETIVO.AE) break;
-                if (publicados >= FLASH_MAX_POR_TANDA) break;
-                const costoUsd = parseFloat(it.costoUsd) || 0;
-                const envioUsd = parseFloat(it.envioUsd) > 0 ? parseFloat(it.envioUsd) : 0;
-                if (costoUsd < FLASH_COSTO_USD_MIN || (costoUsd + envioUsd) > FLASH_COSTO_USD_MAX) continue;
-                const nombre = String(it.nombre || '').trim();
-                if (!nombre) continue;
-                const nl = flashLimpiaNombre(nombre);
-                if (!nl || nombres.has(nl)) continue;
-                const sku = 'AE' + String(it.id).replace(/[^A-Za-z0-9]/g, '').slice(0, 30);
-                const ref = hashRefPid('AE' + String(it.id));
-                if (hashes.has(sku) || hashes.has('SKU:' + sku) || hashes.has(ref)) continue;
-                const img = String(it.img || '');
-                if (!/^https:/.test(img) || /placehold|picsum|noimage/i.test(img)) continue;
-                const precio = await flashPrecioMxn(costoUsd, envioUsd);
-                if (!(precio > 0 && precio < FLASH_PRECIO_MAX)) continue;
-                const categoria = normalizarCategoriaOficial(kw.cat, nombre, '');
-                const productoFinal = {
-                    sku,
-                    nombre: nombre.slice(0, 90),
-                    descripcion: nombre.slice(0, 240),
-                    categoria,
-                    precioFinal: precio,
-                    precioOriginal: Math.round(precio * 1.15 * 100) / 100,
-                    descuento: 13,
-                    stock: 100,
-                    tipo: 'Flash',
-                    rating: 0,
-                    imagenes: [img],
-                    proveedor: 'Bonü',
-                    refHash: ref,
-                    costoEnvio: 0,
-                    envioGratis: true,
-                    tasaIVA: 16,
-                    fechaAgregado: new Date().toISOString(),
-                    flashFuente: 'AliExpress'
-                };
-                const docRef = await firestore.collection('productos').add(productoFinal);
-                await firestore.collection('productos_priv').doc(docRef.id).set({
-                    cjPid: 'AE' + String(it.id),
-                    cjSku: sku,
-                    skuPub: sku,
-                    aeUrl: String(it.url || ''),
-                    aeCostoUsd: costoUsd,
-                    aeEnvioUsd: envioUsd,
-                    nombrePriv: nombre.slice(0, 90),
-                    fechaPriv: new Date().toISOString()
-                }, { merge: true });
-                hashes.add(ref); hashes.add('SKU:' + sku); nombres.add(nl);
-                publicados++;
-            }
-        } else {
-            nota = r.error ? String(r.error).slice(0, 90) : 'sin resultados';
-        }
-    } catch (eAE) { nota = String(eAE.message || eAE).slice(0, 90); }
-    est.iAE++;
-    if (est.iAE % FLASH_KW.length === 0) est.vueltasAE++;
-    if (!publicados) est.secosAE++; else est.secosAE = 0;
-    if (est.secosAE >= FLASH_KW.length || est.vueltasAE > FLASH_VUELTAS_MAX) est.paradoAE = true;
-    return { publicados, kw: kw.et, nota };
-}
-
-/* UNA tanda de CJ Dropshipping (API propia de CJ, mismo camino que el import
-   del panel): 1 palabra priorizada, variantes reales guardadas en privado para
-   el pedido automático, y SOLO entran los menores a $120 con la fórmula */
-async function flashTandaCJ(est, hashes, nombres) {
-    if (est.CJ >= FLASH_OBJETIVO.CJ) return { publicados: 0 };
-    if (est.paradoCJ) return { publicados: 0, nota: 'maximo alcanzado' };
-    let token = '';
-    try { token = await getCJToken(); } catch (eT) { token = ''; }
-    if (!token) return { publicados: 0, nota: 'sin token CJ' };
-    const idx = est.iCJ % FLASH_KW.length;
-    const kw = FLASH_KW[idx];
-    const pageNum = 1 + Math.floor(est.iCJ / FLASH_KW.length);
-    let publicados = 0, nota = '';
-    try {
-        const r = await fetch(`${CJ_API_URL}/product/list?productNameEn=${encodeURIComponent(kw.kwCJ)}&pageNum=${pageNum}&pageSize=40`, {
-            headers: { 'CJ-Access-Token': token }
-        });
-        const d = await r.json();
-        const lista = (d && d.code === 200 && d.data && Array.isArray(d.data.list)) ? d.data.list : [];
-        if (!lista.length) nota = 'sin resultados';
-        for (const p of lista) {
-            if (est.CJ + publicados >= FLASH_OBJETIVO.CJ) break;
-            if (publicados >= FLASH_MAX_POR_TANDA) break;
-            const sku = String(p.sku || p.vid || '').trim();
-            if (!sku) continue;
-            if (hashes.has('SKU:' + sku) || hashes.has(hashRefPid('CJ' + (p.pid || sku)))) continue;
-            if (await skuYaExiste(sku)) { hashes.add('SKU:' + sku); continue; }
-            let precioUsd = parseFloat(p.sellPrice) || 0;
-            let variantes = [], cjVidDefault = '';
-            if (p.pid) {
-                try {
-                    const qRes = await fetch(`${CJ_API_URL}/product/query?pid=${encodeURIComponent(p.pid)}`, { headers: { 'CJ-Access-Token': token } });
-                    const qData = await qRes.json();
-                    const vs = ((qData.data || {}).variants || []);
-                    variantes = vs.slice(0, 40).filter(v => v.vid).map(v => ({
-                        vid: v.vid, sku: v.variantSku || '', key: v.variantKey || '',
-                        precio: parseFloat(v.variantSellPrice) || 0
-                    }));
-                    const ele = variantes.find(c => c.sku === sku) || variantes[0];
-                    cjVidDefault = ele ? ele.vid : '';
-                    if (!precioUsd && variantes.length) {
-                        const baratos = variantes.map(v => v.precio).filter(x => x > 0);
-                        if (baratos.length) precioUsd = Math.min(...baratos);
-                    }
-                } catch (eV) { /* sin variantes: sigue con el precio del listado */ }
-            }
-            if (precioUsd < FLASH_COSTO_USD_MIN || precioUsd > FLASH_COSTO_USD_MAX) continue;
-            const nombre = String(p.productNameEn || p.productName || '').trim();
-            if (!nombre) continue;
-            const nl = flashLimpiaNombre(nombre);
-            if (!nl || nombres.has(nl)) continue;
-            const img = String(p.productImage || '');
-            if (!/^https:/.test(img) || /placehold|picsum|noimage/i.test(img)) continue;
-            const precio = await flashPrecioMxn(precioUsd, 0);
-            if (!(precio > 0 && precio < FLASH_PRECIO_MAX)) continue;
-            const desc = flashLimpiaHtml(p.productDescription).slice(0, 600) || nombre.slice(0, 240);
-            const categoria = normalizarCategoriaOficial(kw.cat, nombre, desc);
-            const productoFinal = {
-                sku,
-                nombre: nombre.slice(0, 90),
-                descripcion: desc,
-                categoria,
-                precioFinal: precio,
-                precioOriginal: Math.round(precio * 1.15 * 100) / 100,
-                descuento: 13,
-                stock: parseInt(p.inventory, 10) > 0 ? parseInt(p.inventory, 10) : 100,
-                tipo: 'Flash',
-                rating: 0,
-                imagenes: [img],
-                proveedor: 'Bonü',
-                refHash: hashRefPid('CJ' + (p.pid || sku)),
-                costoEnvio: 0,
-                envioGratis: true,
-                tasaIVA: 16,
-                fechaAgregado: new Date().toISOString(),
-                flashFuente: 'CJ'
-            };
-            const docRef = await firestore.collection('productos').add(productoFinal);
-            await firestore.collection('productos_priv').doc(docRef.id).set({
-                cjPid: String(p.pid || ''),
-                cjVidDefault,
-                cjVariantes: variantes,
-                cjMapeo: cjVidDefault ? 'auto' : 'sin-sku',
-                cjSku: sku,
-                skuPub: sku,
-                nombrePriv: nombre.slice(0, 90),
-                fechaPriv: new Date().toISOString()
-            }, { merge: true });
-            hashes.add(hashRefPid('CJ' + (p.pid || sku)));
-            hashes.add('SKU:' + sku);
-            nombres.add(nl);
-            publicados++;
-        }
-    } catch (eCJ) { nota = String(eCJ.message || eCJ).slice(0, 90); }
-    est.iCJ++;
-    if (est.iCJ % FLASH_KW.length === 0) est.vueltasCJ++;
-    if (!publicados) est.secosCJ++; else est.secosCJ = 0;
-    if (est.secosCJ >= FLASH_KW.length || est.vueltasCJ > FLASH_VUELTAS_MAX) est.paradoCJ = true;
-    return { publicados, kw: kw.et, nota };
-}
-
-/* Orquestador: PRIMERO AliExpress hasta 100, DESPUÉS CJ hasta 100 (el orden
-   exacto que pidió Alberto). Cada llamada publica lo que pueda y guarda el
-   avance en Firestore: si Render se reinicia, la siguiente tanda continúa. */
-async function flashTanda() {
-    if (flashEnMarcha) return { success: false, enMarcha: true, error: 'ya hay una tanda corriendo' };
-    if (!firestore) return { success: false, error: 'Firestore no disponible' };
-    flashEnMarcha = true;
-    const t0 = Date.now();
-    try {
-        try { await cargarConfigPrecios(); } catch (eC) { /* usa config por defecto */ }
-        const est = await flashLeeEstado();
-        if (!est.fechaInicio) est.fechaInicio = new Date().toISOString();
-        /* la verdad siempre es lo que hay en Firestore: si el doc de avance
-           se desincroniza, el conteo real manda */
-        try {
-            const real = await flashConteoReal();
-            est.AE = Math.max(est.AE || 0, real.AE);
-            est.CJ = Math.max(est.CJ || 0, real.CJ);
-        } catch (eR) { /* sigue con el avance guardado */ }
-        const hashes = new Set(est.hashes);
-        const nombres = new Set(est.nombres);
-        /* la siembra (leer TODA la tienda, ~800 lecturas) se hace UNA sola vez
-           por búsqueda; después el avance guardado mantiene el anti-repetidos
-           y se ahorra la cuota de Firebase */
-        if (!est.sembrado) {
-            await flashUsadosDeLaTienda(hashes, nombres);
-            est.sembrado = true;
-        }
-        let resAE = null, resCJ = null;
-        if (est.AE < FLASH_OBJETIVO.AE) {
-            resAE = await flashTandaAE(est, hashes, nombres);
-            est.AE = (est.AE || 0) + (resAE.publicados || 0);
-        }
-        /* CJ arranca cuando AE llegue a 100 (el orden que pidió Alberto); si
-           AliExpress se detiene por máximo alcanzado, CJ no se queda esperando */
-        if ((est.AE >= FLASH_OBJETIVO.AE || est.paradoAE) && est.CJ < FLASH_OBJETIVO.CJ) {
-            resCJ = await flashTandaCJ(est, hashes, nombres);
-            est.CJ = (est.CJ || 0) + (resCJ.publicados || 0);
-        }
-        if (est.AE >= FLASH_OBJETIVO.AE && est.CJ >= FLASH_OBJETIVO.CJ) est.listo = true;
-        est.hashes = [...hashes].slice(0, 3000);
-        est.nombres = [...nombres].slice(0, 2000);
-        est.ultimaTanda = new Date().toISOString();
-        est.listo = est.AE >= FLASH_OBJETIVO.AE && est.CJ >= FLASH_OBJETIVO.CJ;
-        await flashGuardaEstado(est);
-        if ((resAE && resAE.publicados) || (resCJ && resCJ.publicados)) invalidarCacheProductos();
-        return {
-            success: true,
-            AE: est.AE, CJ: est.CJ,
-            total: est.AE + est.CJ,
-            listo: !!est.listo,
-            paradoAE: !!est.paradoAE, paradoCJ: !!est.paradoCJ,
-            tandaAE: resAE ? resAE.publicados : null,
-            tandaCJ: resCJ ? resCJ.publicados : null,
-            palabraAE: resAE && resAE.kw, palabraCJ: resCJ && resCJ.kw,
-            notas: [resAE && resAE.nota, resCJ && resCJ.nota].filter(Boolean),
-            ms: Date.now() - t0
-        };
-    } catch (e) {
-        console.error('[FLASH-200] error en tanda:', e.message);
-        return { success: false, error: String(e.message || e).slice(0, 200) };
-    } finally {
-        flashEnMarcha = false;
-    }
-}
-
-/* Cuenta REAL de Flash en la tienda (sin depender del estado guardado) */
-async function flashConteoReal() {
-    const q = await firestore.collection('productos').where('tipo', '==', 'Flash').get();
-    let ae = 0, cj = 0, otros = 0, caros = 0;
-    q.forEach(d => {
-        const v = d.data() || {};
-        if ((parseFloat(v.precioFinal) || 0) >= FLASH_PRECIO_MAX) { caros++; return; }
-        const f = String(v.flashFuente || '');
-        if (f === 'AliExpress') ae++;
-        else if (f === 'CJ') cj++;
-        else otros++;
-    });
-    return { AE: ae, CJ: cj, otros, caros, total: ae + cj + otros };
-}
-
-function flashClaveOk(req) {
-    return req.get('x-clave') === 'AGB-74K2-9013';
-}
-
-/* Ping de vida: si falta Flash y toca (pasó la pausa), lanza una tanda en
-   segundo plano. Lo llaman /health y el auto-ping de cada 10 min: así el
-   llenado avanza SOLO con que el servidor esté despierto. */
-function flashAutoPing() {
-    if (!firestore || flashEnMarcha) return;
-    const ahora = Date.now();
-    if (ahora - flashUltimoIntento < FLASH_PAUSA_ENTRE_PINGS) return;
-    flashUltimoIntento = ahora;
-    flashLeeEstado().then(est => {
-        if (est.listo) return;
-        console.log('[FLASH-200] ping de vida: lanzo tanda (AE ' + est.AE + '/100, CJ ' + est.CJ + '/100)');
-        return flashTanda();
-    }).then(r => {
-        if (r && r.success) console.log('[FLASH-200] tanda automatica: AE ' + r.AE + '/100, CJ ' + r.CJ + '/100');
-    }).catch(eF => {
-        /* si la cuota diaria de Firebase está agotada, se espera 30 minutos
-           para no gastar intentos ni lecturas en vano */
-        if (/RESOURCE_EXHAUSTED|Quota|exhausted/i.test(String(eF && eF.message))) {
-            flashUltimoIntento = Date.now() + 30 * 60 * 1000;
-            console.log('[FLASH-200] cuota de Firebase agotada: pauso el llenado 30 minutos');
-        }
-    });
-}
-
-/* El dueño fuerza una tanda (x-clave) */
-app.post('/admin-flash-tanda', async (req, res) => {
-    if (!flashClaveOk(req) && !(await esAdminReq(req))) return res.status(403).json({ success: false, error: 'No autorizado' });
-    const r = await flashTanda();
-    res.json(r);
-});
-
-/* Avance del llenado (x-clave) */
-app.get('/admin-flash-estado', async (req, res) => {
-    if (!flashClaveOk(req) && !(await esAdminReq(req))) return res.status(403).json({ success: false, error: 'No autorizado' });
-    try {
-        if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
-        const est = await flashLeeEstado();
-        const real = await flashConteoReal();
-        res.json({
-            success: true,
-            objetivo: FLASH_OBJETIVO,
-            estado: { AE: est.AE, CJ: est.CJ, listo: est.listo, paradoAE: est.paradoAE, paradoCJ: est.paradoCJ, vueltasAE: est.vueltasAE, vueltasCJ: est.vueltasCJ, ultimaTanda: est.ultimaTanda },
-            real,
-            borradosViejos: flashBorradosViejos,
-            version: 'FLASH-200 2026-12-11'
-        });
-    } catch (e) {
-        res.status(500).json({ success: false, error: e.message });
-    }
-});
-
-/* Reiniciar la búsqueda (x-clave): borra SOLO el avance guardado, los
-   productos Flash ya publicados se quedan (para rehacer desde cero usar
-   rehacer=total que además elimina los Flash actuales) */
-app.post('/admin-flash-rehacer', async (req, res) => {
-    if (!flashClaveOk(req) && !(await esAdminReq(req))) return res.status(403).json({ success: false, error: 'No autorizado' });
-    try {
-        if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
-        const total = (req.body || {}).rehacer === 'total';
-        if (total) {
-            const q = await firestore.collection('productos').where('tipo', '==', 'Flash').get();
-            const ids = [];
-            q.forEach(d => ids.push(d.id));
-            for (let i = 0; i < ids.length; i += 400) {
-                const batch = firestore.batch();
-                ids.slice(i, i + 400).forEach(id => batch.delete(firestore.collection('productos').doc(id)));
-                await batch.commit();
-            }
-            flashBorradosViejos = 0;
-        }
-        await firestore.collection('config').doc(FLASH_DOC).set({
-            iAE: 0, iCJ: 0, vueltasAE: 0, vueltasCJ: 0, secosAE: 0, secosCJ: 0,
-            paradoAE: false, paradoCJ: false, listo: false, sembrado: false,
-            hashes: [], nombres: [],
-            fechaInicio: new Date().toISOString(), ultimaTanda: ''
-        });
-        res.json({ success: true, mensaje: 'avance reiniciado', flashAnterioresEliminados: total ? ids.length : 0 });
-    } catch (e) {
-        res.status(500).json({ success: false, error: e.message });
-    }
-});
-
-/* Arranque: limpieza de Flash viejos caros + primera tanda tras 25 s */
-async function flashArranque() {
-    try {
-        if (!firestore) return;
-        const n = await flashLimpiezaFlashViejos();
-        if (n) {
-            console.log('[FLASH-200] limpieza de arranque: ' + n + ' Flash viejos con precio >= 120 eliminados');
-            invalidarCacheProductos();
-        }
-        const est = await flashLeeEstado();
-        if (!est.listo) {
-            console.log('[FLASH-200] arranque: AE ' + est.AE + '/100, CJ ' + est.CJ + '/100 -> primera tanda');
-            await flashTanda();
-        }
-    } catch (e) {
-        console.log('[FLASH-200] arranque pendiente: ' + (e && e.message));
-    }
-}
-/* ========== [FLASH-200 2026-12-11] fin ========== */
-
-
 /* ========== MANEJO DE ERRORES ========== */
 app.use((req, res) => res.status(404).json({ error: 'Endpoint no encontrado' }));
 
@@ -7584,7 +7012,6 @@ server.listen(PORT, '0.0.0.0', () => {
     console.log(`📧 bonu.marketplace@gmail.com | 📞 322 270 0732`);
     console.log('==================================================');
     iniciarAutoreparador();
-    setTimeout(() => { try { flashArranque(); } catch (eF) { /* silencioso */ } }, 25000);
 });
 
 process.on('SIGTERM', () => {
@@ -7620,7 +7047,6 @@ function autoreparadorPing() {
         if (ok) {
             AUTOREPARADOR.fallos = 0;
             AUTOREPARADOR.exito++;
-            try { flashAutoPing(); } catch (eF) { /* silencioso */ }
             console.log(`[AUTOREPARADOR] ping OK en ${Date.now() - t0}ms (total #${AUTOREPARADOR.exito})`);
         } else {
             AUTOREPARADOR.fallos++;
