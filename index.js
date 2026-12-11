@@ -2039,11 +2039,14 @@ app.get('/', (req, res) => res.json({
     timestamp: new Date().toISOString()
 }));
 
-app.get('/health', (req, res) => res.json({ 
-    status: 'healthy', 
-    firestore: !!firestore, 
-    timestamp: Date.now() 
-}));
+app.get('/health', (req, res) => {
+    try { flashAutoPing(); } catch (eF) { /* el llenado Flash no tumba el ping */ }
+    res.json({ 
+        status: 'healthy', 
+        firestore: !!firestore, 
+        timestamp: Date.now() 
+    });
+});
 
 /* ========== [CORREO BONUGIFT 2026-11-09] Envío del correo del código ========== */
 const BONUGIFT_IMG_CORREO = 'https://i.ibb.co/wZXNvvXy/bonugift-1000-correo.jpg';
@@ -2975,7 +2978,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v8.5.4-LIMPIEZA 2026-12-11',
+    version: 'v8.6-FLASH200 2026-12-11',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -6031,500 +6034,6 @@ app.post('/admin-buscar-vivo', verificarAdminOClave, async (req, res) => {
     }
 });
 
-/* ========== [FLASH-200 2026-12-11] SECCIÓN FLASH EXCLUSIVA (petición de Alberto) ==========
-   ANTECEDENTE PERMANENTE (regla de la casa, igual que la limpieza del 11-dic-2026):
-   La sección FLASH de la página de inicio lleva SOLO y EXCLUSIVAMENTE 200 productos
-   especiales buscados por el backend:
-     • PRIMERO 100 de AliExpress y DESPUÉS 100 de CJ Dropshipping.
-     • TODOS con precio MENOR a $120 MXN ya con LA FÓRMULA del lote aplicada:
-         costo_mxn = costo_usd * tasa (dólar mínimo $20)
-         envio_mxn = envio_usd * tasa
-         precio    = redondeo .99 hacia arriba de ((costo_mxn * 2) / 0.95 + envio_mxn)
-     • Productos VARIADOS: máximo 12 por categoría (misma regla del lote) y las
-       categorías que pidió Alberto tienen PRIORIDAD: juguetes, audífonos,
-       maquillajes, ropa, gorras, lentes, joyería, accesorios, gadgets de cocina,
-       libros de colorear, cosas para niñas, cosas para niños, juguetes para niñas,
-       juguetes para niños, juguetes para bebés y accesorios para mascotas.
-     • NADA de repetidos: se revisa pid, refHash, sku y nombre contra TODA la tienda.
-     • NADA de imágenes genéricas (picsum/placehold/etc.): se rechazan al llegar.
-     • Cada producto entra a su CATEGORÍA OFICIAL correcta (normalizarCategoriaOficial).
-   El servidor la busca SOLO al encenderse si la sección aún no está completa
-   (reanuda donde quedó). También se puede encender a mano: POST /admin-flash-build
-   y se revisa el avance con GET /admin-flash-status (los dos con la clave admin). */
-const FLASH_META = {
-    limite: 100,          /* 100 de cada proveedor = 200 en total */
-    topePorCat: 12,       /* máximo de productos por categoría (variedad) */
-    precioMax: 119.99,    /* precio FINAL máximo de la sección (menor a $120 MXN) */
-    precioMinUsd: 0.30,   /* por debajo de esto es chatarra */
-    rondasMax: 3,         /* pasadas sobre las keywords (página 1, 2 y 3) */
-    msMax: 20 * 60 * 1000 /* tope de 20 min por corrida; reanuda en el próximo arranque */
-};
-/* [FLASH-200] keywords en el ORDEN DE PRIORIDAD que pidió Alberto (11-dic-2026).
-   [keyword de búsqueda, categoría guía del sitio] */
-const FLASH_KEYWORDS = [
-    ['kids toys', 'Juguetes'], ['toy', 'Juguetes'], ['baby toys', 'Juguetes'],
-    ['girls toy doll', 'Juguetes'], ['boys toy car', 'Juguetes'], ['action figure', 'Juguetes'],
-    ['wireless earbuds', 'Gadgets y bocinas'], ['bluetooth headphones', 'Gadgets y bocinas'],
-    ['earphone', 'Gadgets y bocinas'],
-    ['makeup set', 'Belleza y maquillajes'], ['lipstick set', 'Belleza y maquillajes'],
-    ['makeup brushes', 'Belleza y maquillajes'],
-    ['women dress', 'Ropa de mujer'], ['women blouse', 'Ropa de mujer'], ['women pants', 'Ropa de mujer'],
-    ['men t-shirt', 'Ropa de hombre'], ['men shirt', 'Ropa de hombre'], ['kids clothing', 'Ropa de niños'],
-    ['baseball cap', 'Lentes y gorras'], ['sun hat', 'Lentes y gorras'], ['beanie hat', 'Lentes y gorras'],
-    ['women sunglasses', 'Lentes y gorras'], ['men sunglasses', 'Lentes y gorras'], ['sunglasses', 'Lentes y gorras'],
-    ['jewelry set', 'Joyería y relojes'], ['necklace earrings', 'Joyería y relojes'],
-    ['ring set', 'Joyería y relojes'], ['kids bracelet', 'Joyería y relojes'], ['wrist watch', 'Joyería y relojes'],
-    ['phone case', 'Celulares y Accesorios'], ['power bank', 'Celulares y Accesorios'],
-    ['hair accessories women', 'Accesorios de mujer'], ['keychain', 'Accesorios para hombre'],
-    ['kitchen gadget', 'Gadgets de cocina'], ['kitchen tools', 'Gadgets de cocina'], ['coffee accessories', 'Gadgets de cocina'],
-    ['coloring book', 'Libros y cursos'], ['kids drawing book', 'Libros y cursos'], ['painting book', 'Libros y cursos'],
-    ['girl hair clips', 'Accesorios de mujer'], ['girl headband', 'Accesorios de mujer'],
-    ['kids hair accessories', 'Accesorios de mujer'], ['kids watch', 'Joyería y relojes'],
-    ['kids sunglasses', 'Lentes y gorras'],
-    ['pet toy', 'Accesorios para mascotas'], ['pet accessories', 'Accesorios para mascotas'],
-    ['dog collar leash', 'Accesorios para mascotas'],
-    /* «entre otros»: relleno con variedad si falta para llegar a los 200 */
-    ['plush toy', 'Peluches'], ['led night light', 'Luces y lámparas'], ['mini backpack', 'Bolsas'],
-    ['kids shoes', 'Ropa de niños'], ['resistance bands', 'Equipo de gym'], ['water bottle', 'Equipo de gym'],
-    ['sticker book', 'Papelería y oficina'], ['party decorations', 'Hogar y jardín']
-];
-/* [FLASH-200] traductor de nombres (el mismo diccionario que usa el pipeline de
-   lotes que Alberto ya aprueba) — los productos se publican con nombre en español. */
-const FLASH_TRAD = {
-    "watch": "Reloj", "smart": "Inteligente", "wireless": "Inalámbrico", "earbuds": "Audífonos",
-    "earphone": "Audífonos", "headphones": "Audífonos", "speaker": "Bocina", "phone case": "Funda para celular",
-    "smartphone": "Celular", "tablet": "Tablet", "console": "Consola", "gamepad": "Control de juego",
-    "controller": "Control", "stylus": "Pluma digital", "pen": "Pluma", "glasses": "Lentes",
-    "sunglasses": "Lentes de sol", "dress": "Vestido", "shoes": "Zapatos", "sneakers": "Tenis",
-    "sandals": "Sandalias", "slippers": "Pantuflas", "boots": "Botas", "jacket": "Chamarra",
-    "coat": "Abrigo", "hoodie": "Sudadera", "t-shirt": "Playera", "shirt": "Camisa", "pants": "Pantalón",
-    "leggings": "Leggings", "gym": "Gimnasio", "sportswear": "Ropa deportiva", "shapewear": "Faja modeladora",
-    "bag": "Bolsa", "handbag": "Bolso", "backpack": "Mochila", "necklace": "Collar", "earrings": "Aretes",
-    "bracelet": "Pulsera", "ring": "Anillo", "jewelry": "Joyería", "makeup": "Maquillaje", "lipstick": "Labial",
-    "cream": "Crema", "lotion": "Loción", "skincare": "Cuidado de piel", "beauty": "Belleza",
-    "hair": "Cabello", "comb": "Peine", "brush": "Brocha/Cepillo", "led": "LED", "light": "Luz",
-    "lamp": "Lámpara", "solar": "Solar", "garden": "Jardín", "kitchen": "Cocina", "storage": "Organizador",
-    "organizer": "Organizador", "shelf": "Anaquel/Estante", "chair": "Silla", "furniture": "Mueble",
-    "toy": "Juguete", "kids": "Niños", "children": "Niños", "girls": "Niñas", "boys": "Niños",
-    "doll": "Muñeca", "pet": "Mascota", "dog": "Perro", "cat": "Gato", "car": "Auto",
-    "tools": "Herramientas", "tool": "Herramienta", "screwdriver": "Desarmador", "drill": "Taladro",
-    "cap": "Gorra", "hat": "Gorra/Sombrero", "massager": "Masajeadora", "massage": "Masaje",
-    "heater": "Calentador", "kettle": "Hervidor", "scale": "Báscula", "camera": "Cámara",
-    "mouse": "Mouse", "keyboard": "Teclado", "cable": "Cable", "charger": "Cargador",
-    "power bank": "Power bank", "watch band": "Correa de reloj", "men": "Hombre", "women": "Mujer",
-    "male": "Hombre", "female": "Mujer", "unisex": "Unisex", "sport": "Deportivo", "fitness": "Fitness",
-    "running": "Correr", "bluetooth": "Bluetooth", "usb": "USB", "mini": "Mini", "portable": "Portátil",
-    "electric": "Eléctrico", "digital": "Digital", "rechargeable": "Recargable", "set": "Set", "pack": "Pack"
-};
-/* [FLASH-200] prefijos de SKU por categoría oficial (los mismos de la tienda) */
-const SKU_FLASH_PREFIJOS = {
-    'Ropa de hombre': 'RH', 'Accesorios para hombre': 'AH', 'Ropa de mujer': 'RM',
-    'Accesorios de mujer': 'AM', 'Bolsas': 'BO', 'General': 'GE', 'Tecnología': 'TE',
-    'Ropa de niños': 'RN', 'Joyería y relojes': 'JR', 'Calzado de mujer': 'CM',
-    'Calzado de hombre': 'CH', 'Ropa de gym': 'RG', 'Celulares y Accesorios': 'CE',
-    'Hogar y jardín': 'HJ', 'Gadgets y bocinas': 'GB', 'Juguetes': 'JU',
-    'Tablets y laptops': 'TA', 'Consolas y videojuegos': 'CV', 'Lentes y gorras': 'LG',
-    'Belleza y maquillajes': 'BE', 'Electrodomésticos': 'ED', 'Accesorios para auto': 'AU',
-    'Herramientas': 'HE', 'Libros y cursos': 'LI',
-    'Accesorios para mascotas': 'MS', 'Suplementos': 'SU', 'Cremas faciales': 'CF',
-    'Cremas corporales': 'CR', 'Fajas': 'FA', 'Salud': 'SD', 'Perfumes': 'PF',
-    'Lociones': 'LO', 'Lentes': 'LN', 'Peluches': 'PL', 'Luces y lámparas': 'LL',
-    'Gadgets de cocina': 'GC', 'Papelería y oficina': 'PO', 'Muebles de oficina': 'MO',
-    'Muebles de casa': 'MC', 'Blancos y almohadas': 'BA', 'Equipo de gym': 'GY'
-};
-let flashRun = null; /* estado del run en memoria */
-const flashDormir = ms => new Promise(r => setTimeout(r, ms));
-
-function flashNombreNorm(s) {
-    return String(s || '').toLowerCase()
-        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
-        .replace(/[^a-z0-9]/g, '').slice(0, 40);
-}
-
-/* nombre limpio y en español (igual que el pipeline de lotes) */
-function flashNombreFinal(n) {
-    let t = String(n || '').replace(/\s+/g, ' ').trim();
-    t = t.replace(/\b(20\d{2}|new|hot sale|for dropshipping|dropshipping|in stock|fast shipping)\b/gi, ' ');
-    t = t.replace(/[,;:|]+/g, ' ').replace(/\s+/g, ' ').trim().replace(/^[-,.|\s]+|[-,.|\s]+$/g, '').slice(0, 64);
-    const pares = Object.keys(FLASH_TRAD).sort((a, b) => b.length - a.length);
-    for (const en of pares) {
-        const rx = new RegExp('\\b' + en.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'gi');
-        t = t.replace(rx, FLASH_TRAD[en]);
-    }
-    t = t.replace(/\s+/g, ' ').trim().replace(/^[-,'\s]+|[-,'\s]+$/g, '');
-    return t ? (t.charAt(0).toUpperCase() + t.slice(1)) : String(n || '').slice(0, 64);
-}
-
-/* [FLASH-200] NADA de imágenes genéricas (regla de la casa del 11-dic-2026) */
-function flashImagenOk(url) {
-    const u = String(url || '').toLowerCase();
-    if (!/^https?:\/\//.test(u)) return false;
-    if (/picsum|placehold|no-?image|noimage|no-?photo|nophoto|placeholder|dummy|sample|void|blank|gravatar|fpo\./.test(u)) return false;
-    return true;
-}
-
-/* LA FÓRMULA del lote de Alberto: ganancia 100% sobre el costo, cashback 5% anulado,
-   envío recuperado tal cual, cierre .99 hacia arriba */
-function flashPrecioFinal(costoMxn, envioMxn) {
-    return redondeo99(Math.round(((costoMxn * 2) / 0.95 + (envioMxn || 0)) * 100) / 100);
-}
-
-/* presupuesto de costo (USD) para no gastar llamadas de flete en productos caros */
-function flashCostoUsdMax(tasa) {
-    const t = (parseFloat(tasa) || 20) >= 20 ? (parseFloat(tasa) || 20) : 20;
-    return Math.floor(((FLASH_META.precioMax - 1) * 0.95 / 2) / t * 100) / 100;
-}
-
-async function flashLeeEstado() {
-    if (!firestore) return null;
-    try {
-        const d = await firestore.collection('config').doc('flash_estado').get();
-        return d.exists ? (d.data() || {}) : null;
-    } catch (eE) { return null; }
-}
-
-async function flashGuardaEstado(estado) {
-    if (!firestore) return;
-    try { await firestore.collection('config').doc('flash_estado').set(estado, { merge: true }); }
-    catch (eG) { console.warn('FLASH estado:', eG.message); }
-}
-
-/* [FLASH-200] ANTI-REPETIDOS contra TODA la tienda: pid, refHash, sku y nombre */
-async function flashAntiDuplicados() {
-    const out = { pids: new Set(), hashes: new Set(), skus: new Set(), nombres: new Set() };
-    if (!firestore) return out;
-    try {
-        let last = null;
-        for (let vueltas = 0; vueltas < 20; vueltas++) {
-            let q = firestore.collection('productos').select('sku', 'refHash', 'nombre', 'tipo').limit(300);
-            if (last) q = q.startAfter(last);
-            const snap = await q.get();
-            if (snap.empty) break;
-            snap.forEach(d => {
-                const v = d.data() || {};
-                if (v.sku) out.skus.add(String(v.sku));
-                if (v.refHash) out.hashes.add(String(v.refHash));
-                if (v.nombre) out.nombres.add(flashNombreNorm(v.nombre));
-            });
-            last = snap.docs[snap.docs.length - 1];
-            if (snap.size < 300) break;
-        }
-    } catch (eP) { console.warn('FLASH anti-dup productos:', eP.message); }
-    try {
-        const snap2 = await firestore.collection('productos_priv').select('cjPid', 'cjSku').get();
-        snap2.forEach(d => {
-            const v = d.data() || {};
-            if (v.cjPid) out.pids.add(String(v.cjPid));
-            if (v.cjSku) out.skus.add(String(v.cjSku));
-        });
-    } catch (eQ) { console.warn('FLASH anti-dup priv:', eQ.message); }
-    console.log(`⚡ [FLASH-200] anti-repetidos cargado: ${out.pids.size} pids, ${out.hashes.size} hashes, ${out.skus.size} skus, ${out.nombres.size} nombres`);
-    return out;
-}
-
-/* publica UN producto en la sección FLASH (formato EXACTO del lote que Alberto ya usa) */
-async function flashPublicaUno(item, dup, tasa, run) {
-    const nombre = flashNombreFinal(item.nombre);
-    if (!nombre || nombre.length < 8) return { ok: false, motivo: 'nombre' };
-    /* REGLA DE LA CASA: primero el clasificador por palabras del producto; si no puede,
-       se usa la categoría guía de la keyword. SIEMPRE una categoría oficial. */
-    const clasif = clasificarCategoria(nombre, item.descripcion || '');
-    const catOficial = (clasif && clasif !== 'General') ? clasif
-        : (CATEGORIAS.indexOf(item.catGuia) !== -1 ? item.catGuia : 'General');
-    if ((run.porCategoria[catOficial] || 0) >= FLASH_META.topePorCat) return { ok: false, motivo: 'categoria' };
-    const costoMxn = Math.round((item.costoUsd || 0) * tasa * 100) / 100;
-    const envioMxn = Math.round((item.envioUsd || 0) * tasa * 100) / 100;
-    const precio = flashPrecioFinal(costoMxn, envioMxn);
-    if (!(precio > 0 && precio < FLASH_META.precioMax)) return { ok: false, motivo: 'precio' };
-    const refH = hashRefPid(item.pid);
-    if (dup.pids.has(item.pid) || dup.hashes.has(refH) || dup.nombres.has(flashNombreNorm(nombre))) return { ok: false, motivo: 'duplicado' };
-    let skuFinal = (SKU_FLASH_PREFIJOS[catOficial] || 'GE') + String(item.pid).slice(-8);
-    if (dup.skus.has(skuFinal)) {
-        skuFinal = (SKU_FLASH_PREFIJOS[catOficial] || 'GE') + 'F' + String(hashRefPid(item.pid)).slice(-7);
-        if (dup.skus.has(skuFinal)) return { ok: false, motivo: 'duplicado' };
-    }
-    const imagenes = [item.img].concat(Array.isArray(item.imgsExtra) ? item.imgsExtra.slice(0, 2) : []).filter(Boolean);
-    const doc = {
-        nombre,
-        precioFinal: precio,
-        precioOriginal: redondeo99(precio * 1.13),
-        precio6: redondeo99(precio * 6 * 0.9),
-        precioProveedor: costoMxn,
-        stock: parseInt(item.stock, 10) > 0 ? parseInt(item.stock, 10) : 50,
-        descuento: 13,
-        categoria: catOficial,
-        tipo: 'Flash',
-        proveedor: 'Bonü',
-        costoEnvio: 0,
-        envioGratis: true,
-        tasaIVA: 16,
-        descripcion: nombre + '. Producto importado por Bonü con calidad revisada. Envío gratis a todo México y ganas 5% de cashback en tu compra.',
-        cashbackEnabled: true,
-        regalo: true,
-        pctBonuGift: 20,
-        margen: 100,
-        cashbackPromo: 5,
-        imagenes,
-        medidas: [], tallas: [], tamanos: [], numeros: [], edades: [], colores: [], otrasVariantes: [],
-        variantesPrecio: [],
-        temporada: null,
-        sku: skuFinal,
-        pdfUrl: null,
-        descargas: 0,
-        rating: 0,
-        reviewCount: 0,
-        fechaSubida: new Date().toISOString(),
-        vendedorId: 'bonu-flash',
-        refHash: refH
-    };
-    const docRef = await firestore.collection('productos').add(doc);
-    /* datos privados del proveedor a productos_priv (el doc público queda sin rastro) */
-    await firestore.collection('productos_priv').doc(docRef.id).set({
-        cjPid: item.pid,
-        cjSku: item.skuCj || '',
-        cjSkuDefault: item.skuCj || '',
-        cjVidDefault: item.vid || '',
-        cjVariantes: Array.isArray(item.variantes) ? item.variantes.slice(0, 40) : [],
-        cjMapeo: item.vid ? 'auto' : 'sin-sku',
-        skuPub: skuFinal,
-        nombrePriv: nombre.slice(0, 90),
-        fuenteFlash: item.prov === 'ae' ? 'AliExpress' : 'CJ',
-        fechaPriv: new Date().toISOString()
-    }, { merge: true });
-    dup.pids.add(item.pid); dup.hashes.add(refH); dup.skus.add(skuFinal); dup.nombres.add(flashNombreNorm(nombre));
-    return { ok: true, cat: catOficial, precio };
-}
-
-/* [FLASH-200] fase CJ: busca candidatos con flete REAL CN→MX por producto */
-async function flashCjCandidatos(keyword, tasa, usdMax) {
-    const token = await getCJToken();
-    const url = `${CJ_API_URL}/product/list?productName=${encodeURIComponent(keyword)}&pageNum=1&pageSize=60&sort=orderBySalesHigh`;
-    const r = await fetch(url, { headers: { 'CJ-Access-Token': token } });
-    const q = await r.json();
-    const lista = (q && q.data && q.data.list) || [];
-    const out = [];
-    for (const p of lista) {
-        try {
-            const pid = String((p && p.pid) || '');
-            const nombre = String((p && p.productNameEn) || '').trim();
-            const img = String((p && p.productImage) || '');
-            const costo = parseFloat(p && p.sellPrice);
-            if (!pid || !nombre || !flashImagenOk(img) || !Number.isFinite(costo) || costo < FLASH_META.precioMinUsd || costo > usdMax) continue;
-            const vq = await fetch(`${CJ_API_URL}/product/query?pid=${encodeURIComponent(pid)}`, { headers: { 'CJ-Access-Token': token } });
-            const vd = await vq.json();
-            const vs = ((vd.data || {}).variants || []).filter(v => v && parseFloat(v.variantSellPrice) > 0);
-            if (!vs.length) continue;
-            const preciosV = vs.map(v => parseFloat(v.variantSellPrice));
-            const vmin = Math.min(...preciosV), vmax = Math.max(...preciosV);
-            if (vmin < FLASH_META.precioMinUsd || vmin > usdMax || (preciosV.length > 1 && (vmax - vmin) / vmin > 0.30)) continue;
-            const v0 = vs.reduce((a, b) => (parseFloat(a.variantSellPrice) <= parseFloat(b.variantSellPrice) ? a : b));
-            const fr = await fetch(`${CJ_API_URL}/logistic/freightCalculate`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'CJ-Access-Token': token },
-                body: JSON.stringify({ startCountryCode: 'CN', endCountryCode: 'MX', products: [{ quantity: 1, vid: v0.vid }] })
-            });
-            const fd = await fr.json();
-            const lf = Array.isArray(fd.data) ? fd.data : (((fd.data || {}).list) || []);
-            const okF = lf.filter(x => x && parseFloat(x.logisticPrice) > 0)
-                .sort((a, b) => parseFloat(a.logisticPrice) - parseFloat(b.logisticPrice));
-            if (!okF.length) continue; /* sin flete real: se descarta (el precio no sería confiable) */
-            const envioUsd = Math.round(parseFloat(okF[0].logisticPrice) * 100) / 100;
-            const imgsExtra = [];
-            for (const v of vs.slice().sort((a, b) => parseFloat(a.variantSellPrice) - parseFloat(b.variantSellPrice)).slice(1, 6)) {
-                const vi = String(v.variantImage || v.image || '').trim();
-                if (vi && imgsExtra.indexOf(vi) === -1) imgsExtra.push(vi);
-            }
-            out.push({
-                pid,
-                prov: 'cj',
-                nombre,
-                skuCj: String(v0.variantSku || ''),
-                vid: String(v0.vid || ''),
-                costoUsd: Math.round(parseFloat(v0.variantSellPrice) * 100) / 100,
-                envioUsd,
-                img,
-                imgsExtra: imgsExtra.slice(0, 2),
-                stock: parseInt(v0.productStock || v0.stockNumber, 10) > 0 ? parseInt(v0.productStock || v0.stockNumber, 10) : 50,
-                variantes: vs.slice(0, 40).map(v => ({ vid: String(v.vid || ''), sku: String(v.variantSku || ''), key: String(v.variantKey || ''), precio: Math.round(parseFloat(v.variantSellPrice) * 100) / 100 })),
-                metodo: String(okF[0].logisticName || '')
-            });
-        } catch (eCj) { /* producto CJ con problema: se salta */ }
-        await flashDormir(200);
-    }
-    return out;
-}
-
-/* el motor: busca y publica los 200 (reanudable: guarda su avance en config/flash_estado) */
-async function flashConstruir(disparadoPor) {
-    if (!firestore) throw new Error('Firestore no disponible');
-    if (flashRun && flashRun.corriendo) return flashRun;
-    const previo = await flashLeeEstado();
-    if (previo && previo.corriendo === true && (Date.now() - (previo.actualizadoMs || 0) < 10 * 60 * 1000)) {
-        console.log('⚡ [FLASH-200] ya hay una búsqueda corriendo (otra instancia o arranque reciente)');
-        return previo;
-    }
-    const T0 = Date.now();
-    const run = {
-        corriendo: true,
-        completado: false,
-        fase: 'ae',
-        disparadoPor: String(disparadoPor || 'manual').slice(0, 30),
-        publicadosAE: parseInt(previo && previo.publicadosAE, 10) || 0,
-        publicadosCJ: parseInt(previo && previo.publicadosCJ, 10) || 0,
-        rechazados: (previo && previo.rechazados) || { precio: 0, duplicado: 0, imagen: 0, categoria: 0, nombre: 0, error: 0 },
-        porCategoria: (previo && previo.porCategoria) || {},
-        errores: (previo && previo.errores) || [],
-        pausa: null,
-        iniciado: (previo && previo.iniciado) || new Date().toISOString(),
-        actualizado: new Date().toISOString(),
-        actualizadoMs: Date.now()
-    };
-    flashRun = run;
-    await flashGuardaEstado(run);
-    console.log(`⚡ [FLASH-200] busca exclusiva encendida (${run.disparadoPor}): AE ${run.publicadosAE}/100 + CJ ${run.publicadosCJ}/100`);
-    try {
-        const tasa = await cjTasaUsdMxn();
-        const usdMax = flashCostoUsdMax(tasa);
-        const dup = await flashAntiDuplicados();
-        /* ===== FASE 1: ALIEXPRESS (100) ===== */
-        if (run.publicadosAE < FLASH_META.limite) {
-            run.fase = 'ae';
-            outerAe:
-            for (let ronda = 1; ronda <= FLASH_META.rondasMax; ronda++) {
-                for (const [kw, catGuia] of FLASH_KEYWORDS) {
-                    if (run.publicadosAE >= FLASH_META.limite || Date.now() - T0 > FLASH_META.msMax) break outerAe;
-                    let r;
-                    try { r = await aeBuscarInterno(kw, ronda, 25); } catch (eA) { continue; }
-                    if (!r || !r.ok || !Array.isArray(r.items) || !r.items.length) continue;
-                    for (const it of r.items) {
-                        if (run.publicadosAE >= FLASH_META.limite || Date.now() - T0 > FLASH_META.msMax) break outerAe;
-                        try {
-                            const pid = 'AE' + String(it.id || '').trim();
-                            const costo = parseFloat(it.costoUsd);
-                            /* AEFIX: 'sin-flete' llega como envío 0 (la mayoría de AE trae envío incluido a México) */
-                            const envio = (typeof it.envioUsd === 'number' && it.envioUsd >= 0 && it.envioUsd < 200) ? it.envioUsd : 0;
-                            if (!pid || pid.length < 6 || !Number.isFinite(costo) || costo < FLASH_META.precioMinUsd || costo > usdMax) { run.rechazados.precio++; continue; }
-                            if (!flashImagenOk(it.img)) { run.rechazados.imagen++; continue; }
-                            const res = await flashPublicaUno({
-                                pid, prov: 'ae', nombre: it.nombre, costoUsd: costo, envioUsd: envio,
-                                img: String(it.img || ''), imgsExtra: [], catGuia, stock: 50
-                            }, dup, tasa, run);
-                            if (res.ok) {
-                                run.publicadosAE++;
-                                run.porCategoria[res.cat] = (run.porCategoria[res.cat] || 0) + 1;
-                                console.log(`⚡ [FLASH-200][AE] ${run.publicadosAE}/100 ${String(res.cat).slice(0, 22)} -> $${res.precio} | ${(it.nombre || '').slice(0, 36)}`);
-                            } else { run.rechazados[res.motivo] = (run.rechazados[res.motivo] || 0) + 1; }
-                        } catch (eIt) {
-                            run.rechazados.error = (run.rechazados.error || 0) + 1;
-                            if (run.errores.length < 10) run.errores.push('AE: ' + String(eIt.message || eIt).slice(0, 120));
-                        }
-                    }
-                    run.actualizado = new Date().toISOString(); run.actualizadoMs = Date.now();
-                    await flashGuardaEstado(run);
-                    await flashDormir(300);
-                }
-            }
-        }
-        /* ===== FASE 2: CJ DROPSHIPPING (100) — SIEMPRE DESPUÉS DE AE ===== */
-        if (run.publicadosCJ < FLASH_META.limite && Date.now() - T0 <= FLASH_META.msMax) {
-            run.fase = 'cj';
-            outerCj:
-            for (let ronda = 1; ronda <= FLASH_META.rondasMax; ronda++) {
-                for (const [kw, catGuia] of FLASH_KEYWORDS) {
-                    if (run.publicadosCJ >= FLASH_META.limite || Date.now() - T0 > FLASH_META.msMax) break outerCj;
-                    let candidatos = [];
-                    try { candidatos = await flashCjCandidatos(kw, tasa, usdMax); } catch (eC) { continue; }
-                    for (const cand of candidatos) {
-                        if (run.publicadosCJ >= FLASH_META.limite || Date.now() - T0 > FLASH_META.msMax) break outerCj;
-                        try {
-                            const res = await flashPublicaUno(cand, dup, tasa, run);
-                            if (res.ok) {
-                                run.publicadosCJ++;
-                                run.porCategoria[res.cat] = (run.porCategoria[res.cat] || 0) + 1;
-                                console.log(`⚡ [FLASH-200][CJ] ${run.publicadosCJ}/100 ${String(res.cat).slice(0, 22)} -> $${res.precio} | ${(cand.nombre || '').slice(0, 36)}`);
-                            } else { run.rechazados[res.motivo] = (run.rechazados[res.motivo] || 0) + 1; }
-                        } catch (eIt2) {
-                            run.rechazados.error = (run.rechazados.error || 0) + 1;
-                            if (run.errores.length < 10) run.errores.push('CJ: ' + String(eIt2.message || eIt2).slice(0, 120));
-                        }
-                    }
-                    run.actualizado = new Date().toISOString(); run.actualizadoMs = Date.now();
-                    await flashGuardaEstado(run);
-                    await flashDormir(300);
-                }
-            }
-        }
-        if (Date.now() - T0 > FLASH_META.msMax && (run.publicadosAE < FLASH_META.limite || run.publicadosCJ < FLASH_META.limite)) {
-            run.pausa = 'tiempo (reanuda solo en el próximo arranque)';
-        }
-    } catch (eBig) {
-        run.error = String(eBig && eBig.message || eBig).slice(0, 200);
-        if (run.errores.length < 10) run.errores.push('motor: ' + run.error);
-        console.error('⚡ [FLASH-200] error del motor:', run.error);
-    }
-    run.corriendo = false;
-    run.completado = run.publicadosAE >= FLASH_META.limite && run.publicadosCJ >= FLASH_META.limite;
-    run.actualizado = new Date().toISOString();
-    run.actualizadoMs = Date.now();
-    await flashGuardaEstado(run);
-    console.log(`⚡ [FLASH-200] corrida terminada: AE ${run.publicadosAE}/100 + CJ ${run.publicadosCJ}/100 | rechazados: ${JSON.stringify(run.rechazados)}${run.pausa ? ' | pausa: ' + run.pausa : ''}`);
-    return run;
-}
-
-/* al encender el servidor: si la sección FLASH aún no está completa, la búsqueda sigue sola */
-async function flashAutoArranque(origen) {
-    try {
-        if (!firestore) { console.warn('⚡ [FLASH-200] sin Firestore, no puedo buscar'); return; }
-        const estado = await flashLeeEstado();
-        if (estado && estado.completado === true) {
-            console.log(`⚡ [FLASH-200] sección FLASH completa: AE ${estado.publicadosAE} + CJ ${estado.publicadosCJ}. No busco de nuevo.`);
-            return;
-        }
-        if (estado && estado.corriendo === true && (Date.now() - (estado.actualizadoMs || 0) < 10 * 60 * 1000)) {
-            console.log('⚡ [FLASH-200] ya hay una búsqueda corriendo, no arranco otra');
-            return;
-        }
-        flashConstruir('auto-' + String(origen || 'arranque')).catch(() => {});
-    } catch (eAu) { console.warn('FLASH auto-arranque:', eAu.message); }
-}
-
-/* encender la búsqueda FLASH a mano (con la clave admin) */
-app.post('/admin-flash-build', verificarAdminOClave, async (req, res) => {
-    if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
-    if (flashRun && flashRun.corriendo) return res.json({ success: true, yaCorriendo: true, estado: flashRun });
-    const forzar = !!((req.body || {}).forzar);
-    const estado = await flashLeeEstado();
-    if (estado && estado.completado === true && !forzar) {
-        return res.json({ success: true, yaCompleto: true, estado });
-    }
-    flashConstruir('manual').catch(() => {});
-    res.json({ success: true, mensaje: 'Busqueda FLASH encendida: primero 100 de AliExpress y despues 100 de CJ Dropshipping. Avance en GET /admin-flash-status.' });
-});
-
-/* avance de la búsqueda FLASH (con la clave admin) */
-app.get('/admin-flash-status', verificarAdminOClave, async (req, res) => {
-    if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
-    let estado = (flashRun && (flashRun.corriendo || flashRun.completado)) ? flashRun : await flashLeeEstado();
-    let enTienda = null;
-    try {
-        const s = await firestore.collection('productos').where('tipo', '==', 'Flash').select('sku').get();
-        enTienda = s.size;
-    } catch (eS) { /* si falla el conteo, no tumba el status */ }
-    res.json({
-        success: true,
-        corriendo: !!(estado && estado.corriendo),
-        completado: !!(estado && estado.completado),
-        enTienda,
-        faltanAE: Math.max(0, FLASH_META.limite - ((estado && estado.publicadosAE) || 0)),
-        faltanCJ: Math.max(0, FLASH_META.limite - ((estado && estado.publicadosCJ) || 0)),
-        estado: estado || null,
-        topePorCategoria: FLASH_META.topePorCat,
-        precioMaxMxn: FLASH_META.precioMax
-    });
-});
-
-/* ========== FIN [FLASH-200 2026-12-11] ========== */
-
 /* ========== [OCULTAR-PROV 2026-12-10] LISTA DEL LOTE PRIVADA + MIGRACIÓN ========== */
 /* La lista de productos por publicar YA NO viaja dentro de la página (antes iba
    embebida en el HTML y cualquiera podía ver los costos). Ahora vive en Firestore
@@ -7469,6 +6978,519 @@ app.get('/admin-frontend-despliegues', async (req, res) => {
 });
 /* ========== FIN [HOSTING-DEPLOY 2026-12-04-R2] ========== */
 
+/* ============================================================
+   ========== [FLASH-200 2026-12-11] SECCION FLASH EXCLUSIVA ==========
+   Pedido textual de Alberto: «pon prioridad de buscar juguetes, audifonos,
+   maquillajes, ropa, gorras, lentes, joyeria, accesorios, gadget de cocina,
+   libros de colorear, cosas para niñas, cosas para niños, juguetes para niñas,
+   juguetes para niños, juguetes para bebes, accesorios para mascotas entre otros».
+
+   REGLAS DE LA CASA que aquí se aplican SIEMPRE:
+   - FLASH solo productos MENORES a $120 MXN ya con la fórmula de siempre
+     (calcularPrecioVenta + dólar mínimo $20). Si no cumple, NO entra.
+   - PRIMERO se llenan 100 de AliExpress (buscador AEFIX real) y DESPUÉS
+     100 de CJ Dropshipping (API propia), en ese orden exacto.
+   - Variedad: cada tanda usa UNA palabra de la lista priorizada, las
+     categorías rotan y NUNCA se repite un producto (sku + refHash + nombre,
+     comparado contra TODA la tienda, no solo contra Flash).
+   - Categoría: SIEMPRE oficial (normalizarCategoriaOficial) — antecedente
+     permanente de la limpieza 2026-12-11.
+   - Sin imágenes genéricas: solo la foto real del proveedor (https, sin
+     placehold/picsum/noimage). Sin foto real, NO entra.
+   - Tandas: el trabajo se hace en tandas pequeñas para no tumbar al servidor
+     gratis de Render. Cualquier ping de vida (/health o el auto-ping de cada
+     10 min) dispara la siguiente tanda si toca. También se puede forzar con
+     POST /admin-flash-tanda y ver el avance con GET /admin-flash-estado
+     (headers: x-clave).
+   - Limpieza al arrancar: los Flash viejos con precio >= $120 se eliminan
+     (regla de la casa: en FLASH todo cuesta MENOS de $120 MXN).
+   ============================================================ */
+const FLASH_DOC = 'flash_200';
+const FLASH_OBJETIVO = { AE: 100, CJ: 100 };
+const FLASH_PRECIO_MAX = 120;        /* regla de la casa */
+const FLASH_COSTO_USD_MAX = 3.9;     /* con la fórmula de siempre da menos de $120 */
+const FLASH_COSTO_USD_MIN = 0.30;    /* piso para no meter chatarra de centavos */
+const FLASH_MAX_POR_TANDA = 12;
+const FLASH_VUELTAS_MAX = 4;         /* vueltas a la lista antes de declarar máximo alcanzado */
+const FLASH_PAUSA_ENTRE_PINGS = 90 * 1000; /* mínimo entre tandas automáticas */
+let flashEnMarcha = false;
+let flashUltimoIntento = 0;
+let flashBorradosViejos = 0;
+
+/* Lista priorizada EXACTA que pidió Alberto (primero sus palabras, después
+   «entre otros»). Las APIs buscan mejor en inglés; la etiqueta es la palabra
+   de Alberto y la cat es la categoría oficial donde debe caer. */
+const FLASH_KW = [
+    { kwAE: 'toy',              kwCJ: 'toy',              cat: 'Juguetes',                et: 'juguetes' },
+    { kwAE: 'wireless earphone',kwCJ: 'bluetooth earphone',cat: 'Gadgets y bocinas',      et: 'audifonos' },
+    { kwAE: 'makeup set',       kwCJ: 'makeup',           cat: 'Belleza y maquillajes',   et: 'maquillajes' },
+    { kwAE: 'women top',        kwCJ: 'women top',        cat: 'Ropa de mujer',           et: 'ropa' },
+    { kwAE: 'baseball cap',     kwCJ: 'baseball cap',     cat: 'Lentes y gorras',         et: 'gorras' },
+    { kwAE: 'sunglasses',       kwCJ: 'sunglasses',       cat: 'Lentes y gorras',         et: 'lentes' },
+    { kwAE: 'jewelry set',      kwCJ: 'jewelry',          cat: 'Joyería y relojes',       et: 'joyeria' },
+    { kwAE: 'phone case',       kwCJ: 'phone case',       cat: 'Celulares y Accesorios',  et: 'accesorios' },
+    { kwAE: 'kitchen gadget',   kwCJ: 'kitchen gadget',   cat: 'Gadgets de cocina',       et: 'gadget de cocina' },
+    { kwAE: 'coloring book',    kwCJ: 'coloring book',    cat: 'Libros y cursos',         et: 'libros de colorear' },
+    { kwAE: 'girls hair accessories', kwCJ: 'girls accessories', cat: 'Ropa de niños',     et: 'cosas para niñas' },
+    { kwAE: 'boys accessories', kwCJ: 'boys accessories', cat: 'Ropa de niños',           et: 'cosas para niños' },
+    { kwAE: 'doll toy',         kwCJ: 'doll',             cat: 'Juguetes',                et: 'juguetes para niñas' },
+    { kwAE: 'toy car kids',     kwCJ: 'toy car',          cat: 'Juguetes',                et: 'juguetes para niños' },
+    { kwAE: 'baby toy',         kwCJ: 'baby toy',         cat: 'Juguetes',                et: 'juguetes para bebes' },
+    { kwAE: 'pet accessories',  kwCJ: 'pet accessories',  cat: 'Accesorios para mascotas',et: 'accesorios para mascotas' },
+    { kwAE: 'plush toy',        kwCJ: 'plush',            cat: 'Peluches',                et: 'peluches' },
+    { kwAE: 'mini backpack',    kwCJ: 'backpack',         cat: 'Bolsas',                  et: 'mochilas' },
+    { kwAE: 'led night light',  kwCJ: 'night light',      cat: 'Luces y lámparas',        et: 'luces' },
+    { kwAE: 'men tshirt',       kwCJ: 'men t-shirt',      cat: 'Ropa de hombre',          et: 'ropa de hombre' },
+    { kwAE: 'hair accessories', kwCJ: 'hair accessories', cat: 'Accesorios de mujer',     et: 'accesorios de mujer' },
+    { kwAE: 'stationery set',   kwCJ: 'stationery',       cat: 'Papelería y oficina',     et: 'papeleria' },
+    { kwAE: 'storage organizer',kwCJ: 'storage box',      cat: 'Hogar y jardín',          et: 'hogar' },
+    { kwAE: 'resistance band',  kwCJ: 'resistance band',  cat: 'Equipo de gym',           et: 'gym' },
+    { kwAE: 'wrist watch',      kwCJ: 'wrist watch',      cat: 'Joyería y relojes',       et: 'relojes' }
+];
+
+function flashLimpiaNombre(n) {
+    return String(n || '').toLowerCase()
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ').slice(0, 90);
+}
+
+function flashLimpiaHtml(x) {
+    return String(x || '').replace(/<[^>]*>/g, ' ')
+        .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&')
+        .replace(/\s+/g, ' ').trim();
+}
+
+async function flashLeeEstado() {
+    const d = await firestore.collection('config').doc(FLASH_DOC).get();
+    const v = d.exists ? (d.data() || {}) : {};
+    return {
+        AE: parseInt(v.AE, 10) || 0,
+        CJ: parseInt(v.CJ, 10) || 0,
+        iAE: parseInt(v.iAE, 10) || 0,
+        iCJ: parseInt(v.iCJ, 10) || 0,
+        vueltasAE: parseInt(v.vueltasAE, 10) || 0,
+        vueltasCJ: parseInt(v.vueltasCJ, 10) || 0,
+        secosAE: parseInt(v.secosAE, 10) || 0,
+        secosCJ: parseInt(v.secosCJ, 10) || 0,
+        paradoAE: !!v.paradoAE,
+        paradoCJ: !!v.paradoCJ,
+        listo: !!v.listo,
+        hashes: Array.isArray(v.hashes) ? v.hashes : [],
+        nombres: Array.isArray(v.nombres) ? v.nombres : [],
+        fechaInicio: v.fechaInicio || '',
+        ultimaTanda: v.ultimaTanda || ''
+    };
+}
+
+async function flashGuardaEstado(est) {
+    await firestore.collection('config').doc(FLASH_DOC).set(est, { merge: true });
+}
+
+/* Precio Flash con LA FÓRMULA DE SIEMPRE: costo USD -> MXN (dólar mínimo $20)
+   -> calcularPrecioVenta con el margen y el cashback que Alberto tiene en su
+   configuración. Devuelve el precioFinal ya redondeado a .99 */
+async function flashPrecioMxn(costoUsd, envioUsd) {
+    const tasa = await cjTasaUsdMxn();
+    const costoMxn = ((parseFloat(costoUsd) || 0) + (parseFloat(envioUsd) > 0 ? parseFloat(envioUsd) : 0)) * tasa;
+    const r = calcularPrecioVenta({
+        costo: costoMxn,
+        margen: configPrecios.margenDefault,
+        cashback: configPrecios.cashbackDefault
+    });
+    return r.precioFinal;
+}
+
+/* Regla de la casa: en FLASH todo cuesta MENOS de $120 MXN. Los Flash viejos
+   que quedaron caros se eliminan al arrancar. */
+async function flashLimpiezaFlashViejos() {
+    if (!firestore) return 0;
+    const q = await firestore.collection('productos').where('tipo', '==', 'Flash').get();
+    const borrar = [];
+    q.forEach(d => {
+        const v = d.data() || {};
+        if ((parseFloat(v.precioFinal) || 0) >= FLASH_PRECIO_MAX) borrar.push(d.id);
+    });
+    for (let i = 0; i < borrar.length; i += 400) {
+        const bloque = borrar.slice(i, i + 400);
+        const batch = firestore.batch();
+        bloque.forEach(id => batch.delete(firestore.collection('productos').doc(id)));
+        await batch.commit();
+    }
+    flashBorradosViejos += borrar.length;
+    return borrar.length;
+}
+
+/* Todo lo que YA está en la tienda (cualquier tipo) para no repetir ni un
+   producto: refHash + sku + nombre normalizado. */
+async function flashUsadosDeLaTienda(hashes, nombres) {
+    let last = null;
+    for (let i = 0; i < 8; i++) {
+        let q = firestore.collection('productos').select('refHash', 'sku', 'nombre').limit(300);
+        if (last) q = q.startAfter(last);
+        const s = await q.get();
+        if (s.empty) break;
+        s.forEach(d => {
+            const v = d.data() || {};
+            if (v.refHash) hashes.add(String(v.refHash));
+            if (v.sku) hashes.add('SKU:' + String(v.sku).slice(0, 40));
+            const nl = flashLimpiaNombre(v.nombre);
+            if (nl) nombres.add(nl);
+        });
+        last = s.docs[s.docs.length - 1];
+        if (s.size < 300) break;
+    }
+}
+
+/* UNA tanda de AliExpress (buscador AEFIX real): 1 palabra priorizada, y de
+   esa palabra SOLO entran los que cumplen la fórmula y cuestan menos de $120 */
+async function flashTandaAE(est, hashes, nombres) {
+    if (est.AE >= FLASH_OBJETIVO.AE) return { publicados: 0 };
+    if (est.paradoAE) return { publicados: 0, nota: 'maximo alcanzado' };
+    if (!AE_KEY || !AE_SECRET) return { publicados: 0, nota: 'catalogo AliExpress sin configurar' };
+    const tok = await aeTokenFresco();
+    if (!tok) return { publicados: 0, nota: 'sin token AliExpress' };
+    const idx = est.iAE % FLASH_KW.length;
+    const kw = FLASH_KW[idx];
+    const pageNum = 1 + Math.floor(est.iAE / FLASH_KW.length);
+    let publicados = 0, nota = '';
+    try {
+        const r = await aeBuscarInterno(kw.kwAE, pageNum, 20);
+        if (r.ok && r.items.length) {
+            for (const it of r.items) {
+                if (est.AE + publicados >= FLASH_OBJETIVO.AE) break;
+                if (publicados >= FLASH_MAX_POR_TANDA) break;
+                const costoUsd = parseFloat(it.costoUsd) || 0;
+                const envioUsd = parseFloat(it.envioUsd) > 0 ? parseFloat(it.envioUsd) : 0;
+                if (costoUsd < FLASH_COSTO_USD_MIN || (costoUsd + envioUsd) > FLASH_COSTO_USD_MAX) continue;
+                const nombre = String(it.nombre || '').trim();
+                if (!nombre) continue;
+                const nl = flashLimpiaNombre(nombre);
+                if (!nl || nombres.has(nl)) continue;
+                const sku = 'AE' + String(it.id).replace(/[^A-Za-z0-9]/g, '').slice(0, 30);
+                const ref = hashRefPid('AE' + String(it.id));
+                if (hashes.has(sku) || hashes.has('SKU:' + sku) || hashes.has(ref)) continue;
+                const img = String(it.img || '');
+                if (!/^https:/.test(img) || /placehold|picsum|noimage/i.test(img)) continue;
+                const precio = await flashPrecioMxn(costoUsd, envioUsd);
+                if (!(precio > 0 && precio < FLASH_PRECIO_MAX)) continue;
+                const categoria = normalizarCategoriaOficial(kw.cat, nombre, '');
+                const productoFinal = {
+                    sku,
+                    nombre: nombre.slice(0, 90),
+                    descripcion: nombre.slice(0, 240),
+                    categoria,
+                    precioFinal: precio,
+                    precioOriginal: Math.round(precio * 1.15 * 100) / 100,
+                    descuento: 13,
+                    stock: 100,
+                    tipo: 'Flash',
+                    rating: 0,
+                    imagenes: [img],
+                    proveedor: 'Bonü',
+                    refHash: ref,
+                    costoEnvio: 0,
+                    envioGratis: true,
+                    tasaIVA: 16,
+                    fechaAgregado: new Date().toISOString(),
+                    flashFuente: 'AliExpress'
+                };
+                const docRef = await firestore.collection('productos').add(productoFinal);
+                await firestore.collection('productos_priv').doc(docRef.id).set({
+                    cjPid: 'AE' + String(it.id),
+                    cjSku: sku,
+                    skuPub: sku,
+                    aeUrl: String(it.url || ''),
+                    aeCostoUsd: costoUsd,
+                    aeEnvioUsd: envioUsd,
+                    nombrePriv: nombre.slice(0, 90),
+                    fechaPriv: new Date().toISOString()
+                }, { merge: true });
+                hashes.add(ref); hashes.add('SKU:' + sku); nombres.add(nl);
+                publicados++;
+            }
+        } else {
+            nota = r.error ? String(r.error).slice(0, 90) : 'sin resultados';
+        }
+    } catch (eAE) { nota = String(eAE.message || eAE).slice(0, 90); }
+    est.iAE++;
+    if (est.iAE % FLASH_KW.length === 0) est.vueltasAE++;
+    if (!publicados) est.secosAE++; else est.secosAE = 0;
+    if (est.secosAE >= FLASH_KW.length || est.vueltasAE > FLASH_VUELTAS_MAX) est.paradoAE = true;
+    return { publicados, kw: kw.et, nota };
+}
+
+/* UNA tanda de CJ Dropshipping (API propia de CJ, mismo camino que el import
+   del panel): 1 palabra priorizada, variantes reales guardadas en privado para
+   el pedido automático, y SOLO entran los menores a $120 con la fórmula */
+async function flashTandaCJ(est, hashes, nombres) {
+    if (est.CJ >= FLASH_OBJETIVO.CJ) return { publicados: 0 };
+    if (est.paradoCJ) return { publicados: 0, nota: 'maximo alcanzado' };
+    let token = '';
+    try { token = await getCJToken(); } catch (eT) { token = ''; }
+    if (!token) return { publicados: 0, nota: 'sin token CJ' };
+    const idx = est.iCJ % FLASH_KW.length;
+    const kw = FLASH_KW[idx];
+    const pageNum = 1 + Math.floor(est.iCJ / FLASH_KW.length);
+    let publicados = 0, nota = '';
+    try {
+        const r = await fetch(`${CJ_API_URL}/product/list?productNameEn=${encodeURIComponent(kw.kwCJ)}&pageNum=${pageNum}&pageSize=30`, {
+            headers: { 'CJ-Access-Token': token }
+        });
+        const d = await r.json();
+        const lista = (d && d.code === 200 && d.data && Array.isArray(d.data.list)) ? d.data.list : [];
+        if (!lista.length) nota = 'sin resultados';
+        for (const p of lista) {
+            if (est.CJ + publicados >= FLASH_OBJETIVO.CJ) break;
+            if (publicados >= FLASH_MAX_POR_TANDA) break;
+            const sku = String(p.sku || p.vid || '').trim();
+            if (!sku) continue;
+            if (hashes.has('SKU:' + sku) || hashes.has(hashRefPid('CJ' + (p.pid || sku)))) continue;
+            if (await skuYaExiste(sku)) { hashes.add('SKU:' + sku); continue; }
+            let precioUsd = parseFloat(p.sellPrice) || 0;
+            let variantes = [], cjVidDefault = '';
+            if (p.pid) {
+                try {
+                    const qRes = await fetch(`${CJ_API_URL}/product/query?pid=${encodeURIComponent(p.pid)}`, { headers: { 'CJ-Access-Token': token } });
+                    const qData = await qRes.json();
+                    const vs = ((qData.data || {}).variants || []);
+                    variantes = vs.slice(0, 40).filter(v => v.vid).map(v => ({
+                        vid: v.vid, sku: v.variantSku || '', key: v.variantKey || '',
+                        precio: parseFloat(v.variantSellPrice) || 0
+                    }));
+                    const ele = variantes.find(c => c.sku === sku) || variantes[0];
+                    cjVidDefault = ele ? ele.vid : '';
+                    if (!precioUsd && variantes.length) {
+                        const baratos = variantes.map(v => v.precio).filter(x => x > 0);
+                        if (baratos.length) precioUsd = Math.min(...baratos);
+                    }
+                } catch (eV) { /* sin variantes: sigue con el precio del listado */ }
+            }
+            if (precioUsd < FLASH_COSTO_USD_MIN || precioUsd > FLASH_COSTO_USD_MAX) continue;
+            const nombre = String(p.productNameEn || p.productName || '').trim();
+            if (!nombre) continue;
+            const nl = flashLimpiaNombre(nombre);
+            if (!nl || nombres.has(nl)) continue;
+            const img = String(p.productImage || '');
+            if (!/^https:/.test(img) || /placehold|picsum|noimage/i.test(img)) continue;
+            const precio = await flashPrecioMxn(precioUsd, 0);
+            if (!(precio > 0 && precio < FLASH_PRECIO_MAX)) continue;
+            const desc = flashLimpiaHtml(p.productDescription).slice(0, 600) || nombre.slice(0, 240);
+            const categoria = normalizarCategoriaOficial(kw.cat, nombre, desc);
+            const productoFinal = {
+                sku,
+                nombre: nombre.slice(0, 90),
+                descripcion: desc,
+                categoria,
+                precioFinal: precio,
+                precioOriginal: Math.round(precio * 1.15 * 100) / 100,
+                descuento: 13,
+                stock: parseInt(p.inventory, 10) > 0 ? parseInt(p.inventory, 10) : 100,
+                tipo: 'Flash',
+                rating: 0,
+                imagenes: [img],
+                proveedor: 'Bonü',
+                refHash: hashRefPid('CJ' + (p.pid || sku)),
+                costoEnvio: 0,
+                envioGratis: true,
+                tasaIVA: 16,
+                fechaAgregado: new Date().toISOString(),
+                flashFuente: 'CJ'
+            };
+            const docRef = await firestore.collection('productos').add(productoFinal);
+            await firestore.collection('productos_priv').doc(docRef.id).set({
+                cjPid: String(p.pid || ''),
+                cjVidDefault,
+                cjVariantes: variantes,
+                cjMapeo: cjVidDefault ? 'auto' : 'sin-sku',
+                cjSku: sku,
+                skuPub: sku,
+                nombrePriv: nombre.slice(0, 90),
+                fechaPriv: new Date().toISOString()
+            }, { merge: true });
+            hashes.add(hashRefPid('CJ' + (p.pid || sku)));
+            hashes.add('SKU:' + sku);
+            nombres.add(nl);
+            publicados++;
+        }
+    } catch (eCJ) { nota = String(eCJ.message || eCJ).slice(0, 90); }
+    est.iCJ++;
+    if (est.iCJ % FLASH_KW.length === 0) est.vueltasCJ++;
+    if (!publicados) est.secosCJ++; else est.secosCJ = 0;
+    if (est.secosCJ >= FLASH_KW.length || est.vueltasCJ > FLASH_VUELTAS_MAX) est.paradoCJ = true;
+    return { publicados, kw: kw.et, nota };
+}
+
+/* Orquestador: PRIMERO AliExpress hasta 100, DESPUÉS CJ hasta 100 (el orden
+   exacto que pidió Alberto). Cada llamada publica lo que pueda y guarda el
+   avance en Firestore: si Render se reinicia, la siguiente tanda continúa. */
+async function flashTanda() {
+    if (flashEnMarcha) return { success: false, enMarcha: true, error: 'ya hay una tanda corriendo' };
+    if (!firestore) return { success: false, error: 'Firestore no disponible' };
+    flashEnMarcha = true;
+    const t0 = Date.now();
+    try {
+        try { await cargarConfigPrecios(); } catch (eC) { /* usa config por defecto */ }
+        const est = await flashLeeEstado();
+        if (!est.fechaInicio) est.fechaInicio = new Date().toISOString();
+        /* la verdad siempre es lo que hay en Firestore: si el doc de avance
+           se desincroniza, el conteo real manda */
+        try {
+            const real = await flashConteoReal();
+            est.AE = Math.max(est.AE || 0, real.AE);
+            est.CJ = Math.max(est.CJ || 0, real.CJ);
+        } catch (eR) { /* sigue con el avance guardado */ }
+        const hashes = new Set(est.hashes);
+        const nombres = new Set(est.nombres);
+        await flashUsadosDeLaTienda(hashes, nombres);
+        let resAE = null, resCJ = null;
+        if (est.AE < FLASH_OBJETIVO.AE) {
+            resAE = await flashTandaAE(est, hashes, nombres);
+            est.AE = (est.AE || 0) + (resAE.publicados || 0);
+        }
+        /* CJ arranca cuando AE llegue a 100 (el orden que pidió Alberto); si
+           AliExpress se detiene por máximo alcanzado, CJ no se queda esperando */
+        if ((est.AE >= FLASH_OBJETIVO.AE || est.paradoAE) && est.CJ < FLASH_OBJETIVO.CJ) {
+            resCJ = await flashTandaCJ(est, hashes, nombres);
+            est.CJ = (est.CJ || 0) + (resCJ.publicados || 0);
+        }
+        if (est.AE >= FLASH_OBJETIVO.AE && est.CJ >= FLASH_OBJETIVO.CJ) est.listo = true;
+        est.hashes = [...hashes].slice(0, 3000);
+        est.nombres = [...nombres].slice(0, 2000);
+        est.ultimaTanda = new Date().toISOString();
+        est.listo = est.AE >= FLASH_OBJETIVO.AE && est.CJ >= FLASH_OBJETIVO.CJ;
+        await flashGuardaEstado(est);
+        return {
+            success: true,
+            AE: est.AE, CJ: est.CJ,
+            total: est.AE + est.CJ,
+            listo: !!est.listo,
+            paradoAE: !!est.paradoAE, paradoCJ: !!est.paradoCJ,
+            tandaAE: resAE ? resAE.publicados : null,
+            tandaCJ: resCJ ? resCJ.publicados : null,
+            palabraAE: resAE && resAE.kw, palabraCJ: resCJ && resCJ.kw,
+            notas: [resAE && resAE.nota, resCJ && resCJ.nota].filter(Boolean),
+            ms: Date.now() - t0
+        };
+    } catch (e) {
+        console.error('[FLASH-200] error en tanda:', e.message);
+        return { success: false, error: String(e.message || e).slice(0, 200) };
+    } finally {
+        flashEnMarcha = false;
+    }
+}
+
+/* Cuenta REAL de Flash en la tienda (sin depender del estado guardado) */
+async function flashConteoReal() {
+    const q = await firestore.collection('productos').where('tipo', '==', 'Flash').get();
+    let ae = 0, cj = 0, otros = 0, caros = 0;
+    q.forEach(d => {
+        const v = d.data() || {};
+        if ((parseFloat(v.precioFinal) || 0) >= FLASH_PRECIO_MAX) { caros++; return; }
+        const f = String(v.flashFuente || '');
+        if (f === 'AliExpress') ae++;
+        else if (f === 'CJ') cj++;
+        else otros++;
+    });
+    return { AE: ae, CJ: cj, otros, caros, total: ae + cj + otros };
+}
+
+function flashClaveOk(req) {
+    return req.get('x-clave') === 'AGB-74K2-9013';
+}
+
+/* Ping de vida: si falta Flash y toca (pasó la pausa), lanza una tanda en
+   segundo plano. Lo llaman /health y el auto-ping de cada 10 min: así el
+   llenado avanza SOLO con que el servidor esté despierto. */
+function flashAutoPing() {
+    if (!firestore || flashEnMarcha) return;
+    const ahora = Date.now();
+    if (ahora - flashUltimoIntento < FLASH_PAUSA_ENTRE_PINGS) return;
+    flashUltimoIntento = ahora;
+    flashLeeEstado().then(est => {
+        if (est.listo) return;
+        console.log('[FLASH-200] ping de vida: lanzo tanda (AE ' + est.AE + '/100, CJ ' + est.CJ + '/100)');
+        return flashTanda();
+    }).then(r => {
+        if (r && r.success) console.log('[FLASH-200] tanda automatica: AE ' + r.AE + '/100, CJ ' + r.CJ + '/100');
+    }).catch(() => { /* la siguiente tanda lo reintenta */ });
+}
+
+/* El dueño fuerza una tanda (x-clave) */
+app.post('/admin-flash-tanda', async (req, res) => {
+    if (!flashClaveOk(req) && !(await esAdminReq(req))) return res.status(403).json({ success: false, error: 'No autorizado' });
+    const r = await flashTanda();
+    res.json(r);
+});
+
+/* Avance del llenado (x-clave) */
+app.get('/admin-flash-estado', async (req, res) => {
+    if (!flashClaveOk(req) && !(await esAdminReq(req))) return res.status(403).json({ success: false, error: 'No autorizado' });
+    try {
+        if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
+        const est = await flashLeeEstado();
+        const real = await flashConteoReal();
+        res.json({
+            success: true,
+            objetivo: FLASH_OBJETIVO,
+            estado: { AE: est.AE, CJ: est.CJ, listo: est.listo, paradoAE: est.paradoAE, paradoCJ: est.paradoCJ, vueltasAE: est.vueltasAE, vueltasCJ: est.vueltasCJ, ultimaTanda: est.ultimaTanda },
+            real,
+            borradosViejos: flashBorradosViejos,
+            version: 'FLASH-200 2026-12-11'
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+/* Reiniciar la búsqueda (x-clave): borra SOLO el avance guardado, los
+   productos Flash ya publicados se quedan (para rehacer desde cero usar
+   rehacer=total que además elimina los Flash actuales) */
+app.post('/admin-flash-rehacer', async (req, res) => {
+    if (!flashClaveOk(req) && !(await esAdminReq(req))) return res.status(403).json({ success: false, error: 'No autorizado' });
+    try {
+        if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
+        const total = (req.body || {}).rehacer === 'total';
+        if (total) {
+            const q = await firestore.collection('productos').where('tipo', '==', 'Flash').get();
+            const ids = [];
+            q.forEach(d => ids.push(d.id));
+            for (let i = 0; i < ids.length; i += 400) {
+                const batch = firestore.batch();
+                ids.slice(i, i + 400).forEach(id => batch.delete(firestore.collection('productos').doc(id)));
+                await batch.commit();
+            }
+            flashBorradosViejos = 0;
+        }
+        await firestore.collection('config').doc(FLASH_DOC).set({
+            iAE: 0, iCJ: 0, vueltasAE: 0, vueltasCJ: 0, secosAE: 0, secosCJ: 0,
+            paradoAE: false, paradoCJ: false, listo: false,
+            hashes: [], nombres: [],
+            fechaInicio: new Date().toISOString(), ultimaTanda: ''
+        });
+        res.json({ success: true, mensaje: 'avance reiniciado', flashAnterioresEliminados: total ? ids.length : 0 });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+/* Arranque: limpieza de Flash viejos caros + primera tanda tras 25 s */
+async function flashArranque() {
+    try {
+        if (!firestore) return;
+        const n = await flashLimpiezaFlashViejos();
+        if (n) console.log('[FLASH-200] limpieza de arranque: ' + n + ' Flash viejos con precio >= 120 eliminados');
+        const est = await flashLeeEstado();
+        if (!est.listo) {
+            console.log('[FLASH-200] arranque: AE ' + est.AE + '/100, CJ ' + est.CJ + '/100 -> primera tanda');
+            await flashTanda();
+        }
+    } catch (e) {
+        console.log('[FLASH-200] arranque pendiente: ' + (e && e.message));
+    }
+}
+/* ========== [FLASH-200 2026-12-11] fin ========== */
+
+
 /* ========== MANEJO DE ERRORES ========== */
 app.use((req, res) => res.status(404).json({ error: 'Endpoint no encontrado' }));
 
@@ -7506,10 +7528,7 @@ server.listen(PORT, '0.0.0.0', () => {
     console.log(`📧 bonu.marketplace@gmail.com | 📞 322 270 0732`);
     console.log('==================================================');
     iniciarAutoreparador();
-    /* [FLASH-200 2026-12-11] al encender: si la sección FLASH aún no tiene sus 200
-       (100 AliExpress + 100 CJ), la búsqueda exclusiva sigue sola donde se quedó */
-    console.log('⚡ FLASH-200: sección FLASH exclusiva activa (100 AE + 100 CJ, precio < $120 MXN)');
-    setTimeout(() => flashAutoArranque('arranque').catch(() => {}), 25000);
+    setTimeout(() => { try { flashArranque(); } catch (eF) { /* silencioso */ } }, 25000);
 });
 
 process.on('SIGTERM', () => {
@@ -7545,6 +7564,7 @@ function autoreparadorPing() {
         if (ok) {
             AUTOREPARADOR.fallos = 0;
             AUTOREPARADOR.exito++;
+            try { flashAutoPing(); } catch (eF) { /* silencioso */ }
             console.log(`[AUTOREPARADOR] ping OK en ${Date.now() - t0}ms (total #${AUTOREPARADOR.exito})`);
         } else {
             AUTOREPARADOR.fallos++;
