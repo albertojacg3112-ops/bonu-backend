@@ -716,28 +716,98 @@ async function leePriv(id) {
     } catch (ePriv) { return {}; }
 }
 
-/* ========== CATEGORÍAS ========== */
+/* ========== CATEGORÍAS ==========
+   [LIMPIEZA 2026-12-11] ANTECEDENTE PERMANENTE (regla de la casa de Alberto):
+   esta lista es AHORA LA MISMA lista oficial de la tienda (la del frontend,
+   incluida «Equipo de gym»). NINGÚN endpoint del backend puede publicar un
+   producto con una categoría que no esté aquí: normalizarCategoriaOficial()
+   corrige o clasifica antes de guardar. Antes esta lista tenía categorías
+   distintas a la tienda («Belleza», «Calzado de Hombre», «Mascotas y
+   accesorios»…) y por eso había productos en categorías que no existían. */
 const CATEGORIAS = [
-    'Ropa de hombre', 'Ropa de mujer', 'Tecnología', 'Belleza', 'Juguetes',
-    'Celulares y Accesorios', 'Hogar y jardín', 'Accesorios de hombre',
-    'Accesorios de mujer', 'Calzado de Hombre', 'Calzado de mujer',
-    'Perfumes', 'Joyería y relojes', 'Ropa de niños', 'Calzado de niños',
-    'Consolas y videojuegos', 'Equipo de gym', 'Mascotas y accesorios',
-    'Herramientas y accesorios de Auto', 'General'
+    'Ropa de hombre', 'Accesorios para hombre', 'Ropa de mujer', 'Accesorios de mujer',
+    'Bolsas', 'General', 'Tecnología', 'Ropa de niños', 'Joyería y relojes',
+    'Calzado de mujer', 'Calzado de hombre', 'Ropa de gym', 'Equipo de gym',
+    'Celulares y Accesorios', 'Hogar y jardín', 'Gadgets y bocinas', 'Juguetes',
+    'Tablets y laptops', 'Consolas y videojuegos', 'Lentes y gorras',
+    'Belleza y maquillajes', 'Electrodomésticos', 'Accesorios para auto', 'Herramientas',
+    'Libros y cursos', 'Accesorios para mascotas', 'Suplementos', 'Cremas faciales',
+    'Cremas corporales', 'Fajas', 'Salud', 'Perfumes', 'Lociones', 'Lentes',
+    'Peluches', 'Luces y lámparas', 'Gadgets de cocina', 'Papelería y oficina',
+    'Muebles de oficina', 'Muebles de casa', 'Blancos y almohadas'
 ];
-
-function detectarCategoria(nombre = '', descripcion = '') {
-    const txt = (nombre + ' ' + descripcion).toLowerCase();
-    const mapa = [
-        ['Celulares y Accesorios', ['celular','iphone','samsung','funda','cargador']],
-        ['Tecnología', ['computadora','laptop','tablet','teclado','mouse']],
-        ['Ropa de mujer', ['vestido','blusa','falda','mujer']],
-        ['Ropa de hombre', ['camisa','pantalon','hombre']]
-    ];
-    for (const [cat, kws] of mapa) {
-        if (kws.some(k => txt.includes(k))) return cat;
+/* mapa de categorías viejas que el backend usaba antes (quedan corregidas) */
+const MAPA_CATEGORIAS_VIEJAS = {
+    'calzado de hombre': 'Calzado de hombre',
+    'mascotas y accesorios': 'Accesorios para mascotas',
+    'herramientas y accesorios de auto': 'Herramientas',
+    'equipo de gimnasio': 'Equipo de gym',
+    'ropa deportiva': 'Ropa de gym',
+    'accesorios para el hogar': 'Hogar y jardín'
+};
+function llaveSinAcentos(s) {
+    return String(s || '').toLowerCase()
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
+}
+/* Clasificador por palabras: SIEMPRE devuelve una categoría oficial. */
+function clasificarCategoria(nombre, descripcion) {
+    const t = ' ' + llaveSinAcentos(nombre + ' ' + (descripcion || '')) + ' ';
+    const tiene = (re) => re.test(t);
+    if (tiene(/shoe|sneaker|sandal|slipper|boot|heel|zapato|botas|tenis de/)) {
+        if (tiene(/kid|child|nin|baby|bebe|toddler|boys|girls/)) return 'Ropa de niños';
+        if (tiene(/women|woman|mujer|dam[ae]|ladies/)) return 'Calzado de mujer';
+        if (tiene(/men |man |hombre/)) return 'Calzado de hombre';
+        return 'Calzado de mujer';
     }
+    if (tiene(/watch|reloj|earring|arete|necklace|bracelet|pulsera|ring|anillo|jewel|joyer|pendant/)) return 'Joyería y relojes';
+    if (tiene(/dress|vestido|shirt|camisa|blouse|blusa|pants|pantal|jeans|hoodie|sudadera|jacket|chaqueta|coat|abrigo|skirt|falda|shorts|swimsuit|bra |lingerie|pajama|pijama|underwear|polo|cardigan|jumpsuit|bodysuit|leggings|top /)) {
+        if (tiene(/kid|child|nin|baby|bebe|toddler|boys|girls/)) return 'Ropa de niños';
+        if (tiene(/gym|fitness|sport|deportiv|yoga|training|running|compresi/)) return 'Ropa de gym';
+        if (tiene(/women|woman|mujer|dam[ae]|ladies|girl/)) return 'Ropa de mujer';
+        if (tiene(/men |man |hombre|boy/)) return 'Ropa de hombre';
+        return 'Ropa de mujer';
+    }
+    if (tiene(/toy|juguete|lego|puzzle|rompecabezas|doll|munec|rc |control remot|kite|water gun/)) { if (tiene(/pet|dog|cat |perro|gato|mascota/)) return 'Accesorios para mascotas'; return 'Juguetes'; }
+    if (tiene(/pet|dog|cat |perro|gato|mascota|hamster|acuario/)) return 'Accesorios para mascotas';
+    if (tiene(/lipstick|labial|makeup|maquillaje|cosmetic|serum|facial|hair|cabello|shampoo|perfume|locion|skin care|crema/)) return 'Belleza y maquillajes';
+    if (tiene(/supplement|suplemento|vitamin|vitamina|protein|proteina|collagen|colageno|gummies|capsule/)) return 'Suplementos';
+    if (tiene(/lamp|lampara|night light|luz|candel|velador/)) return 'Luces y lámparas';
+    if (tiene(/kitchen|cocina|blender|licuadora|coffee|cafe|cook|olla|sarten|knife|cuchillo|air fryer/)) return 'Gadgets de cocina';
+    if (tiene(/backpack|mochila|bag|bolsa|handbag|cartera|wallet|billetera|luggage|maleta/)) return 'Bolsas';
+    if (tiene(/tool|herramient|drill|taladro|screw|tornill|wrench|multimetro|measure|medidor/)) return 'Herramientas';
+    if (tiene(/car |auto|vehicle|vehiculo|motorcycle|motocicleta|bike|biciclet|tire|llanta/)) return 'Accesorios para auto';
+    if (tiene(/plant|planta|garden|jardin|seed|semilla|maceta|hogar|cleaning|limpieza|storage|organizador/)) return 'Hogar y jardín';
+    if (tiene(/gym|fitness|dumbbell|mancuern|yoga mat|resistance|ab roller|tumbler|shaker|munecuera|wrist/)) return 'Equipo de gym';
+    if (tiene(/phone|celular|iphone|samsung|xiaomi|charger|cargador|power bank|cable usb|soporte celular/)) return 'Celulares y Accesorios';
+    if (tiene(/tablet|laptop|notebook|computad|macbook|ipad/)) return 'Tablets y laptops';
+    if (tiene(/ps4|ps5|playstation|xbox|nintendo|gamepad|joystick|consola|controller/)) return 'Consolas y videojuegos';
+    if (tiene(/speaker|bocina|headphone|headset|earphone|audifono|bluetooth|drone|dron|projector|proyector|camera|camara/)) return 'Gadgets y bocinas';
+    if (tiene(/health|salud|massager|masajeador|medical|medico|therapy|terapia|postura/)) return 'Salud';
     return 'General';
+}
+/* [LIMPIEZA 2026-12-11] Único punto de verdad para categorías al publicar:
+   si la categoría ya es oficial se respeta; si no, primero se clasifica por
+   palabras (reconoce el producto); si el clasificador no puede y la categoría
+   vieja está en el mapa, usa el mapa. SIEMPRE devuelve una categoría oficial. */
+function normalizarCategoriaOficial(categoria, nombre, descripcion) {
+    const cat = String(categoria || '').trim();
+    if (CATEGORIAS.indexOf(cat) !== -1) return cat;
+    const lk = llaveSinAcentos(cat);
+    const clasif = clasificarCategoria(nombre, descripcion + ' ' + cat);
+    if (clasif !== 'General') return clasif;
+    if (MAPA_CATEGORIAS_VIEJAS[lk]) return MAPA_CATEGORIAS_VIEJAS[lk];
+    return 'General';
+}
+
+/* [LIMPIEZA 2026-12-11] ANTI-REPETIDOS (regla de la casa): jamás publicar un SKU
+   que ya existe en la tienda. Por esto había productos repetidos en la página. */
+async function skuYaExiste(sku) {
+    if (!sku || !firestore) return false;
+    try {
+        const q = await firestore.collection('productos').where('sku', '==', String(sku)).limit(1).get();
+        return !q.empty;
+    } catch (eS) { return false; }
 }
 
 const generarId = () => `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
@@ -2905,7 +2975,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v8.5.3-OCULTO-VIVO 2026-12-11',
+    version: 'v8.5.4-LIMPIEZA 2026-12-11',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -3532,18 +3602,26 @@ app.post('/api/cj/import', verificarAdmin, async (req, res) => {
             }
         } catch (eV) { console.warn('CJ import variantes:', eV.message); }
         
+        /* [LIMPIEZA 2026-12-11] ANTI-REPETIDOS: si el SKU ya está publicado, NO se vuelve a publicar */
+        if (await skuYaExiste(sku)) {
+            return res.status(409).json({ success: false, error: `El producto ${sku} ya está publicado en tu tienda (no duplico nada). Edítalo desde el panel si necesitas cambiar algo.` });
+        }
+        
         const productoFinal = {
             sku,
             nombre,
             descripcion: producto.productDescription || '',
-            categoria: categoria || detectarCategoria(nombre, ''),
+            categoria: normalizarCategoriaOficial(categoria, nombre, producto.productDescription || ''),
             precioFinal: parseFloat(precioVenta),
             precioOriginal: parseFloat(precioVenta) * 1.15,
             descuento: 13,
             stock: producto.inventory || 100,
             tipo: tipo || 'Ofertas',
             rating: 0,
-            imagenes: producto.productImage ? [producto.productImage] : ['https://picsum.photos/500/500'],
+            /* [LIMPIEZA 2026-12-11] sin imagen del proveedor NO se inventa una foto genérica
+               (jamás picsum/placehold): el producto va sin fotos y el guardián de la tienda
+               no lo muestra hasta que Alberto le ponga una imagen real. */
+            imagenes: producto.productImage ? [producto.productImage] : [],
             proveedor: 'Bonü',
             refHash: hashRefPid(producto.pid || sku),
             costoEnvio: 0,
@@ -3673,18 +3751,24 @@ app.post('/api/tvcmall/import', verificarAdmin, async (req, res) => {
         const product = data.product;
         const nombre = product.name || `Producto ${sku}`;
         
+        /* [LIMPIEZA 2026-12-11] ANTI-REPETIDOS: si el SKU ya está publicado, NO se vuelve a publicar */
+        if (await skuYaExiste(sku)) {
+            return res.status(409).json({ success: false, error: `El producto ${sku} ya está publicado en tu tienda (no duplico nada). Edítalo desde el panel si necesitas cambiar algo.` });
+        }
+        
         const productoFinal = {
             sku,
             nombre,
             descripcion: product.description || '',
-            categoria: categoria || detectarCategoria(nombre, ''),
+            categoria: normalizarCategoriaOficial(categoria, nombre, product.description || ''),
             precioFinal: parseFloat(precioVenta),
             precioOriginal: parseFloat(precioVenta) * 1.15,
             descuento: 13,
             stock: product.stock || 0,
             tipo: tipo || 'Ofertas',
             rating: 0,
-            imagenes: product.images || (product.image ? [product.image] : ['https://picsum.photos/500/500']),
+            /* [LIMPIEZA 2026-12-11] sin imagen del proveedor NO se inventa foto genérica (jamás picsum) */
+            imagenes: (Array.isArray(product.images) && product.images.length) ? product.images : (product.image ? [product.image] : []),
             proveedor: 'TVCmall',
             fechaAgregado: new Date().toISOString()
         };
@@ -3784,18 +3868,24 @@ app.post('/api/sunsky/import', verificarAdmin, async (req, res) => {
         const product = data.product;
         const nombre = product.name || `Producto ${sku}`;
         
+        /* [LIMPIEZA 2026-12-11] ANTI-REPETIDOS: si el SKU ya está publicado, NO se vuelve a publicar */
+        if (await skuYaExiste(sku)) {
+            return res.status(409).json({ success: false, error: `El producto ${sku} ya está publicado en tu tienda (no duplico nada). Edítalo desde el panel si necesitas cambiar algo.` });
+        }
+        
         const productoFinal = {
             sku,
             nombre,
             descripcion: product.description || '',
-            categoria: categoria || detectarCategoria(nombre, ''),
+            categoria: normalizarCategoriaOficial(categoria, nombre, product.description || ''),
             precioFinal: parseFloat(precioVenta),
             precioOriginal: parseFloat(precioVenta) * 1.15,
             descuento: 13,
             stock: product.stock || 0,
             tipo: tipo || 'Ofertas',
             rating: 0,
-            imagenes: product.images || (product.image ? [product.image] : ['https://picsum.photos/500/500']),
+            /* [LIMPIEZA 2026-12-11] sin imagen del proveedor NO se inventa foto genérica (jamás picsum) */
+            imagenes: (Array.isArray(product.images) && product.images.length) ? product.images : (product.image ? [product.image] : []),
             proveedor: 'SunSky',
             fechaAgregado: new Date().toISOString()
         };
