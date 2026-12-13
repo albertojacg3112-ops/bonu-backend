@@ -557,7 +557,9 @@ function calcularCashbackOrden(items, totalCompra) {
     for (const i of (Array.isArray(items) ? items : [])) {
         const baseLinea = (parseFloat(i.precioReal) || 0) * (parseInt(i.cantidad) || 0);
         const promo = Math.min(CASHBACK_MAX_PRODUCTO, Math.max(0, parseFloat(i.cashbackPromo) || 0));
-        const pctLinea = Math.max(pctNivel, promo);
+        /* [FLASH-MARGEN50 v9.3] línea Flash/sinCashback: NO gana cashback ni aunque
+           el carrito alcance el nivel 10% o 15% (regla del dueño para FLASH) */
+        const pctLinea = i.sinCashback ? 0 : Math.max(pctNivel, promo);
         const montoLinea = baseLinea * pctLinea / 100;
         monto += montoLinea;
         lineas.push({ id: i.id, nombre: i.nombre || '', pct: pctLinea, monto: Math.round(montoLinea * 100) / 100 });
@@ -1448,6 +1450,10 @@ app.post('/api/checkout', checkoutLimiter, async (req, res) => {
             precioProveedor: costoProveedorReal || precioReal,
             /* SAGA 4: cashback promo publicado para este producto (7,8,10,12,15,18,20) si existe */
             cashbackPromo: Math.min(CASHBACK_MAX_PRODUCTO, parseFloat(prod.cashbackPromo) || 0),
+            /* [FLASH-MARGEN50 v9.3] los productos Flash NO ganan cashback (decisión del
+               dueño): flag sinCashback en su documento o tipo Flash. El carrito de
+               Flash paga 0 de cashback, línea por línea, sin importar el nivel. */
+            sinCashback: !!(prod.sinCashback) || String(prod.tipo || '') === 'Flash',
             /* [BG-CHECKOUT 2026-11-18] TOPE BONÜGIFT: solo los productos con regalito 🎁 se pueden
                pagar con saldo, y de cada uno solo su % publicado (pctBonuGift, default 20%). */
             regalo: !!(prod.regalo),
@@ -2980,7 +2986,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v9.2-FOREVERLAND 2026-12-14',
+    version: 'v9.4-FOREVERLAND-250 2026-12-14',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -7047,6 +7053,7 @@ app.get('/admin-frontend-despliegues', async (req, res) => {
 const FLASH_DOC = 'flash_200';
 const FLASH_OBJETIVO = { AE: 100, CJ: 100 };
 const FLASH_PRECIO_MAX = 120;        /* regla de la casa */
+const FLASH_MARGEN_MIN = 50;         /* [FLASH-MARGEN50 v9.3] ganancia mínima 50% en Flash (regla del dueño) */
 const FLASH_COSTO_USD_MAX = 3.9;     /* con la fórmula de siempre da menos de $120 */
 const FLASH_COSTO_USD_MIN = 0.30;    /* piso para no meter chatarra de centavos */
 const FLASH_MAX_POR_TANDA = 20;   /* tandas mas grandes: menos tandas, menos lecturas */
@@ -7126,16 +7133,18 @@ async function flashGuardaEstado(est) {
     await firestore.collection('config').doc(FLASH_DOC).set(est, { merge: true });
 }
 
-/* Precio Flash con LA FÓRMULA DE SIEMPRE: costo USD -> MXN (dólar mínimo $20)
-   -> calcularPrecioVenta con el margen y el cashback que Alberto tiene en su
-   configuración. Devuelve el precioFinal ya redondeado a .99 */
+/* [FLASH-MARGEN50 v9.3] Precio Flash con las NUEVAS REGLAS del dueño:
+   SIN cashback en la fórmula (el producto Flash NO regala cashback, así que el
+   precio ya no se infla para financiar ese 5%) y ganancia MÍNIMA 50% (si su
+   config global tiene margen mayor, se usa el de su config).
+   Peor caso verificado: costo $3.90 x $20 = $78 -> x1.50 = $117 -> $117.99 < $120 ✓ */
 async function flashPrecioMxn(costoUsd, envioUsd) {
     const tasa = await cjTasaUsdMxn();
     const costoMxn = ((parseFloat(costoUsd) || 0) + (parseFloat(envioUsd) > 0 ? parseFloat(envioUsd) : 0)) * tasa;
     const r = calcularPrecioVenta({
         costo: costoMxn,
-        margen: configPrecios.margenDefault,
-        cashback: configPrecios.cashbackDefault
+        margen: Math.max(FLASH_MARGEN_MIN, configPrecios.margenDefault),
+        cashback: 0
     });
     return r.precioFinal;
 }
@@ -7232,6 +7241,12 @@ async function flashTandaAE(est, hashes, nombres) {
                     envioGratis: true,
                     tasaIVA: 16,
                     fechaAgregado: new Date().toISOString(),
+                    /* [FLASH-MARGEN50 v9.3] el Flash NO regala cashback y NO acepta
+                       saldo BonüGift: sin ajuste del 5% en el precio, ganancia limpia */
+                    cashbackPromo: 0,
+                    sinCashback: true,
+                    regalo: false,
+                    pctBonuGift: 0,
                     flashFuente: 'AliExpress'
                 };
                 const docRef = await firestore.collection('productos').add(productoFinal);
@@ -7353,6 +7368,12 @@ async function flashTandaCJ(est, hashes, nombres) {
                 envioGratis: true,
                 tasaIVA: 16,
                 fechaAgregado: new Date().toISOString(),
+                /* [FLASH-MARGEN50 v9.3] el Flash NO regala cashback y NO acepta
+                   saldo BonüGift: sin ajuste del 5% en el precio, ganancia limpia */
+                cashbackPromo: 0,
+                sinCashback: true,
+                regalo: false,
+                pctBonuGift: 0,
                 flashFuente: 'CJ'
             };
             const docRef = await firestore.collection('productos').add(productoFinal);
@@ -7571,9 +7592,12 @@ async function flashArranque() {
 /* ========== [FLASH-200 2026-12-11] fin ========== */
 
 /* ============================================================
-   [FOREVERLAND 2026-12-14] Slider de JUGUETES que pidió Alberto:
+   [FOREVERLAND v9.4 2026-12-14] Slider de JUGUETES que pidió Alberto:
    "abajo del slide Flash, un slide ForeverLand con TODOS los juguetes
    que cuesten menos de $120 MXN, aplicando LA FÓRMULA DEL DUEÑO".
+   [V9.4 - NUEVO RANGO que pidió Alberto 2026-12-14]:
+   "subamos un poco el rango: de $0.30 USD a $250 pesos mexicanos para
+   ForeverLand; y si hay 500 juguetes en este rango, dámelos de 100 en 100".
    LA FÓRMULA DEL DUEÑO (la misma de sus lotes, verbatim):
      precio = r99((costo_mxn * 2) / 0.95 + envio_mxn)
      = costo + 100% de ganancia, ajustado por cashback 5%, + envío REAL de CJ.
@@ -7581,7 +7605,8 @@ async function flashArranque() {
      servidor (la lección v9.1: el campo del listado es productSku).
    - El envío se calcula REAL a México con freightCalculate (mismo cálculo del
      pipeline de lotes) y va INCLUIDO en el precio (envioGratis: true).
-   - Regla de la casa: SOLO se publica si el precio queda < $120 MXN.
+   - Regla de la casa: SOLO se publica si el precio queda < $250 MXN
+     (antes era $120; el piso de costo sigue en $0.30 USD).
    - Anti-repetidos: mismos hashes/nombres que Flash + toda la tienda.
    - Endpoints: POST /admin-foreverland-tanda, GET /admin-foreverland-estado,
      POST /admin-foreverland-rehacer ({"rehacer":"total"} además lo borra todo).
@@ -7589,15 +7614,19 @@ async function flashArranque() {
      el autoreparador (misma mecánica que Flash, con su propia pausa de 5 min).
    ============================================================ */
 const FL_DOC = 'foreverland_estado';
-const FL_OBJETIVO = 100;
-const FL_PRECIO_MAX = 120;        /* regla de la casa de Alberto */
-const FL_COSTO_USD_MAX = 2.50;    /* con su fórmula (x2 + envío real) mantiene el precio bajo el tope */
-const FL_COSTO_USD_MIN = 0.30;    /* piso para no meter chatarra de centavos */
-const FL_ENVIO_USD_MAX = 4.50;    /* sólo sanidad: el filtro real es la fórmula del dueño (< $120).
+const FL_OBJETIVO = 500;          /* [V9.4] "si hay 500 juguetes en este rango, dámelos" */
+const FL_PRECIO_MAX = 250;        /* [V9.4] nuevo tope que pidió Alberto (antes $120) */
+const FL_COSTO_USD_MAX = 5.90;    /* [V9.4] techo matemático de la fórmula del dueño con tope
+   $250: (250 / 0.95) / (2 * 20) = 5.937 USD. Con costo mayor es IMPOSIBLE quedar
+   bajo $250 aunque el envío sea 0; el filtro real lo aplica la fórmula. */
+const FL_COSTO_USD_MIN = 0.30;    /* piso para no meter chatarra de centavos (el mismo de siempre) */
+const FL_ENVIO_USD_MAX = 4.50;    /* sólo sanidad: el filtro real es la fórmula del dueño (< $250).
    Verificado en vivo: el envío CJ a MX de juguetes ligeros cuesta ~$2.8-3.5 USD
    y combinado con costos baratos SÍ cabe bajo el tope (ej. $0.60 + $3.40 = $93.99). */
-const FL_MAX_POR_TANDA = 12;
-const FL_VUELTAS_MAX = 4;
+const FL_MAX_POR_TANDA = 100;     /* [V9.4] "de 100 en 100": cada tanda llena hasta 100 juguetes */
+const FL_MAX_PAGINAS_TANDA = 14;  /* [V9.4] techo de páginas de CJ evaluadas por tanda (seguridad) */
+const FL_VUELTAS_MAX = 8;         /* [V9.4] vueltas máximas sobre las palabras (antes 4; con
+   objetivo 500 necesita más profundidad) */
 const FL_PAUSA_ENTRE_PINGS = 5 * 60 * 1000; /* mínimo entre tandas automáticas (5 min) */
 let flEnMarcha = false;
 let flUltimoIntento = 0;
@@ -7608,7 +7637,11 @@ let flUltimoIntento = 0;
 const FL_KW = ['toy', 'plush toy', 'toy car', 'educational toy', 'doll',
                'building blocks', 'puzzle', 'squishy toy', 'fidget toy',
                'stuffed animal', 'dinosaur toy', 'baby toy', 'toy kitchen',
-               'bubble toy', 'wooden toy'];
+               'bubble toy', 'wooden toy',
+               /* [V9.4] palabras extra para llegar a 500 juguetes: más variedad
+                  y más profundidad de búsqueda sin repetir resultados */
+               'action figure', 'board game', 'bath toy', 'toy train',
+               'musical toy', 'rc car', 'marble run'];
 
 async function flLeeEstado() {
     const d = await firestore.collection('config').doc(FL_DOC).get();
@@ -7658,17 +7691,25 @@ async function flPrecioMxn(costoUsd, envioUsd) {
     return redondeo99((costoMxn * 2) / 0.95 + envioMxn);
 }
 
-/* UNA tanda de juguetes ForeverLand: 1 palabra, SOLO los que con la fórmula
-   del dueño quedan por debajo de $120 MXN */
+/* UNA tanda de juguetes ForeverLand ([V9.4] ahora DE 100 EN 100 como pidió
+   Alberto): página tras página de CJ (palabras que rotan solas) hasta llenar
+   el lote, SOLO los que con la fórmula del dueño quedan por debajo de $250 MXN */
 async function flTandaCJ(est, hashes, nombres) {
     if (est.CJ >= FL_OBJETIVO) return { publicados: 0 };
     if (est.paradoCJ) return { publicados: 0, nota: 'maximo alcanzado' };
     let token = '';
     try { token = await getCJToken(); } catch (eT) { token = ''; }
     if (!token) return { publicados: 0, nota: 'sin token CJ' };
-    const kw = FL_KW[est.iCJ % FL_KW.length];
-    const pageNum = 1 + Math.floor(est.iCJ / FL_KW.length);
-    let publicados = 0, nota = '';
+    let publicados = 0, nota = '', ultimaKw = '', paginas = 0;
+    /* [V9.4] varias páginas por tanda hasta llenar FL_MAX_POR_TANDA (100).
+       Techo de páginas por seguridad y las MISMAS señales de paro de siempre:
+       vueltas máximas sobre las palabras o FL_KW.length páginas secas seguidas. */
+    while (est.CJ + publicados < FL_OBJETIVO && publicados < FL_MAX_POR_TANDA &&
+           paginas < FL_MAX_PAGINAS_TANDA && !est.paradoCJ) {
+        const kw = FL_KW[est.iCJ % FL_KW.length];
+        const pageNum = 1 + Math.floor(est.iCJ / FL_KW.length);
+        ultimaKw = kw;
+        let publicadosPagina = 0;
     try {
         const r = await fetch(`${CJ_API_URL}/product/list?productNameEn=${encodeURIComponent(kw)}&minPrice=${FL_COSTO_USD_MIN}&maxPrice=${FL_COSTO_USD_MAX}&pageNum=${pageNum}&pageSize=40`, { headers: { 'CJ-Access-Token': token } });
         const d = await r.json();
@@ -7735,6 +7776,12 @@ async function flTandaCJ(est, hashes, nombres) {
                 envioGratis: true,
                 tasaIVA: 16,
                 fechaAgregado: new Date().toISOString(),
+                /* [FLASH-MARGEN50 v9.3] ForeverLand usa la fórmula del dueño (con su
+                   ÷0.95 que financia el cashback): se comporta como los productos
+                   normales de la tienda (cashback base y regalito BonüGift) */
+                cashbackPromo: 5,
+                regalo: true,
+                pctBonuGift: 20,
                 foreverFuente: 'CJ'
             };
             const docRef = await firestore.collection('productos').add(productoFinal);
@@ -7752,13 +7799,19 @@ async function flTandaCJ(est, hashes, nombres) {
             hashes.add('SKU:' + sku);
             nombres.add(nl);
             publicados++;
+            publicadosPagina++;
         }
     } catch (eCJ) { nota = String(eCJ.message || eCJ).slice(0, 90); }
+    paginas++;
     est.iCJ++;
-    if (est.iCJ % FL_KW.length === 0) est.vueltasCJ++;
-    if (!publicados) est.secosCJ++; else est.secosCJ = 0;
-    if (est.secosCJ >= FL_KW.length || est.vueltasCJ > FL_VUELTAS_MAX) est.paradoCJ = true;
-    return { publicados, kw, nota };
+    if (est.iCJ % FL_KW.length === 0) {
+        est.vueltasCJ++;
+        if (est.vueltasCJ > FL_VUELTAS_MAX) est.paradoCJ = true;
+    }
+    if (!publicadosPagina) est.secosCJ++; else est.secosCJ = 0;
+    if (est.secosCJ >= FL_KW.length) est.paradoCJ = true;
+    } /* fin del while de páginas [V9.4] */
+    return { publicados, kw: ultimaKw, nota };
 }
 
 /* Cuenta REAL de ForeverLand en la tienda */
@@ -7823,7 +7876,9 @@ function flAutoPing() {
     if (ahora - flUltimoIntento < FL_PAUSA_ENTRE_PINGS) return;
     flUltimoIntento = ahora;
     flLeeEstado().then(est => {
-        if (est.listo) return;
+        /* [V9.4] la verdad es el CONTEO contra el objetivo nuevo (500): si v9.2
+           ya había marcado listo con 100, el llenado se reanuda solo hasta 500 */
+        if ((est.CJ || 0) >= FL_OBJETIVO) return;
         console.log('[FOREVERLAND] ping de vida: lanzo tanda (Juguetes ' + est.CJ + '/' + FL_OBJETIVO + ')');
         return flTanda();
     }).catch(eF => {
@@ -7834,7 +7889,7 @@ function flAutoPing() {
     });
 }
 
-/* Limpieza de ForeverLand viejos caros (regla: todo < $120) */
+/* Limpieza de ForeverLand viejos caros (regla [V9.4]: todo < $250) */
 async function flLimpiezaViejos() {
     if (!firestore) return 0;
     const q = await firestore.collection('productos').where('tipo', '==', 'ForeverLand').get();
@@ -7857,11 +7912,11 @@ async function flArranque() {
         if (!firestore) return;
         const n = await flLimpiezaViejos();
         if (n) {
-            console.log('[FOREVERLAND] limpieza de arranque: ' + n + ' ForeverLand con precio >= 120 eliminados');
+            console.log('[FOREVERLAND] limpieza de arranque: ' + n + ' ForeverLand con precio >= ' + FL_PRECIO_MAX + ' eliminados');
             invalidarCacheProductos();
         }
         const est = await flLeeEstado();
-        if (!est.listo) {
+        if ((est.CJ || 0) < FL_OBJETIVO) {
             console.log('[FOREVERLAND] arranque: Juguetes ' + est.CJ + '/' + FL_OBJETIVO + ' -> primera tanda');
             await flTanda();
         }
@@ -7888,7 +7943,7 @@ app.get('/admin-foreverland-estado', async (req, res) => {
             objetivo: FL_OBJETIVO,
             estado: { CJ: est.CJ, listo: est.listo, paradoCJ: est.paradoCJ, vueltasCJ: est.vueltasCJ, ultimaTanda: est.ultimaTanda },
             real,
-            version: 'FOREVERLAND v9.2 2026-12-14'
+            version: 'FOREVERLAND v9.4 2026-12-14'
         });
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
