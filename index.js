@@ -2979,7 +2979,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v8.9-FLASH-CJFIX 2026-12-14',
+    version: 'v9.0-FLASH-CJPRICE 2026-12-14',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -7272,10 +7272,12 @@ async function flashTandaCJ(est, hashes, nombres) {
     const pageNum = 1 + Math.floor(est.iCJ / FLASH_KW.length);
     let publicados = 0, nota = '';
     try {
-        /* [CJFIX v8.9] CJ API2.0 /product/list busca con el param productName;
-           productNameEn es un campo de RESPUESTA y CJ lo ignora: devolvía el
-           listado global de más vendidos (todo caro) y por eso no entraba nada. */
-        const r = await fetch(`${CJ_API_URL}/product/list?productName=${encodeURIComponent(kw.kwCJ)}&pageNum=${pageNum}&pageSize=40`, {
+        /* [CJPRICE v9.0] Busqueda por nombre EN (productNameEn es el param
+           valido para nombres en ingles segun la doc de CJ) + filtro de precio
+           EN EL SERVIDOR: CJ solo devuelve productos dentro de la banda de
+           costo de Flash ($0.30-$3.90), asi que casi nada se descarta aqui y
+           cada tanda aprovecha las 40 posiciones. */
+        const r = await fetch(`${CJ_API_URL}/product/list?productNameEn=${encodeURIComponent(kw.kwCJ)}&minPrice=${FLASH_COSTO_USD_MIN}&maxPrice=${FLASH_COSTO_USD_MAX}&pageNum=${pageNum}&pageSize=40`, {
             headers: { 'CJ-Access-Token': token }
         });
         const d = await r.json();
