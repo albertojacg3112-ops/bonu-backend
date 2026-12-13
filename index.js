@@ -2979,7 +2979,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v8.8-CACHE-FLASH200-FIXES 2026-12-14',
+    version: 'v8.9-FLASH-CJFIX 2026-12-14',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -7272,7 +7272,10 @@ async function flashTandaCJ(est, hashes, nombres) {
     const pageNum = 1 + Math.floor(est.iCJ / FLASH_KW.length);
     let publicados = 0, nota = '';
     try {
-        const r = await fetch(`${CJ_API_URL}/product/list?productNameEn=${encodeURIComponent(kw.kwCJ)}&pageNum=${pageNum}&pageSize=40`, {
+        /* [CJFIX v8.9] CJ API2.0 /product/list busca con el param productName;
+           productNameEn es un campo de RESPUESTA y CJ lo ignora: devolvía el
+           listado global de más vendidos (todo caro) y por eso no entraba nada. */
+        const r = await fetch(`${CJ_API_URL}/product/list?productName=${encodeURIComponent(kw.kwCJ)}&pageNum=${pageNum}&pageSize=40`, {
             headers: { 'CJ-Access-Token': token }
         });
         const d = await r.json();
@@ -7503,9 +7506,13 @@ app.post('/admin-flash-rehacer', async (req, res) => {
     try {
         if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
         const total = (req.body || {}).rehacer === 'total';
+        /* [CJFIX v8.9] ids se declara FUERA del if(total): antes el res.json lo
+           leía fuera de su bloque y lanzaba "ids is not defined" (HTTP 500) aun
+           cuando el reinicio ya había funcionado, y el script de llenado creía
+           que el PREP había fallado. */
+        let ids = [];
         if (total) {
             const q = await firestore.collection('productos').where('tipo', '==', 'Flash').get();
-            const ids = [];
             q.forEach(d => ids.push(d.id));
             for (let i = 0; i < ids.length; i += 400) {
                 const batch = firestore.batch();
