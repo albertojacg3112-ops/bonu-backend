@@ -2042,6 +2042,7 @@ app.get('/', (req, res) => res.json({
 
 app.get('/health', (req, res) => {
     try { flashAutoPing(); } catch (eF) { /* el llenado Flash no tumba el ping */ }
+    try { flAutoPing(); } catch (eFL) { /* el llenado ForeverLand tampoco */ }
     res.json({ 
         status: 'healthy', 
         firestore: !!firestore, 
@@ -2979,7 +2980,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v9.0-FLASH-CJPRICE 2026-12-14',
+    version: 'v9.2-FOREVERLAND 2026-12-14',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -7286,29 +7287,43 @@ async function flashTandaCJ(est, hashes, nombres) {
         for (const p of lista) {
             if (est.CJ + publicados >= FLASH_OBJETIVO.CJ) break;
             if (publicados >= FLASH_MAX_POR_TANDA) break;
-            const sku = String(p.sku || p.vid || '').trim();
-            if (!sku) continue;
-            if (hashes.has('SKU:' + sku) || hashes.has(hashRefPid('CJ' + (p.pid || sku)))) continue;
-            if (await skuYaExiste(sku)) { hashes.add('SKU:' + sku); continue; }
+            /* [SKUFIX v9.1] verificado EN VIVO contra la API de CJ: el /product/list
+               NO regresa 'sku' ni 'vid' — el campo correcto del listado es
+               'productSku'. Con el campo equivocado TODO se descartaba en el
+               if(!sku) y CJ quedaba en cero aunque el buscador sí traía miles de
+               productos dentro de la banda de precio ($0.30-$3.90). */
+            const pidL = String(p.pid || '').trim();
+            const skuL = String(p.productSku || p.sku || '').trim();
+            if (!pidL && !skuL) continue;
+            if (hashes.has(hashRefPid('CJ' + (pidL || skuL)))) continue;
             let precioUsd = parseFloat(p.sellPrice) || 0;
-            let variantes = [], cjVidDefault = '';
-            if (p.pid) {
+            let variantes = [], cjVidDefault = '', sku = skuL;
+            if (pidL) {
                 try {
-                    const qRes = await fetch(`${CJ_API_URL}/product/query?pid=${encodeURIComponent(p.pid)}`, { headers: { 'CJ-Access-Token': token } });
+                    const qRes = await fetch(`${CJ_API_URL}/product/query?pid=${encodeURIComponent(pidL)}`, { headers: { 'CJ-Access-Token': token } });
                     const qData = await qRes.json();
                     const vs = ((qData.data || {}).variants || []);
                     variantes = vs.slice(0, 40).filter(v => v.vid).map(v => ({
                         vid: v.vid, sku: v.variantSku || '', key: v.variantKey || '',
                         precio: parseFloat(v.variantSellPrice) || 0
                     }));
-                    const ele = variantes.find(c => c.sku === sku) || variantes[0];
+                    const ele = (sku && variantes.find(c => c.sku === sku)) || variantes[0];
                     cjVidDefault = ele ? ele.vid : '';
-                    if (!precioUsd && variantes.length) {
+                    if (!sku && ele) sku = ele.sku || String(ele.vid);
+                    /* [SKUFIX v9.1] el costo que manda es el de la variante que
+                       de verdad se va a pedir (la default), no el mínimo del
+                       listado: así el precio al cliente y el costo real cuadran */
+                    const pDef = ele ? ele.precio : 0;
+                    if (pDef > 0) precioUsd = pDef;
+                    else if (!precioUsd && variantes.length) {
                         const baratos = variantes.map(v => v.precio).filter(x => x > 0);
                         if (baratos.length) precioUsd = Math.min(...baratos);
                     }
                 } catch (eV) { /* sin variantes: sigue con el precio del listado */ }
             }
+            if (!sku) continue;
+            if (hashes.has('SKU:' + sku)) continue;
+            if (await skuYaExiste(sku)) { hashes.add('SKU:' + sku); continue; }
             if (precioUsd < FLASH_COSTO_USD_MIN || precioUsd > FLASH_COSTO_USD_MAX) continue;
             const nombre = String(p.productNameEn || p.productName || '').trim();
             if (!nombre) continue;
@@ -7555,6 +7570,357 @@ async function flashArranque() {
 }
 /* ========== [FLASH-200 2026-12-11] fin ========== */
 
+/* ============================================================
+   [FOREVERLAND 2026-12-14] Slider de JUGUETES que pidió Alberto:
+   "abajo del slide Flash, un slide ForeverLand con TODOS los juguetes
+   que cuesten menos de $120 MXN, aplicando LA FÓRMULA DEL DUEÑO".
+   LA FÓRMULA DEL DUEÑO (la misma de sus lotes, verbatim):
+     precio = r99((costo_mxn * 2) / 0.95 + envio_mxn)
+     = costo + 100% de ganancia, ajustado por cashback 5%, + envío REAL de CJ.
+   - Fuente: CJ Dropshipping. Búsqueda productNameEn + banda de costo en el
+     servidor (la lección v9.1: el campo del listado es productSku).
+   - El envío se calcula REAL a México con freightCalculate (mismo cálculo del
+     pipeline de lotes) y va INCLUIDO en el precio (envioGratis: true).
+   - Regla de la casa: SOLO se publica si el precio queda < $120 MXN.
+   - Anti-repetidos: mismos hashes/nombres que Flash + toda la tienda.
+   - Endpoints: POST /admin-foreverland-tanda, GET /admin-foreverland-estado,
+     POST /admin-foreverland-rehacer ({"rehacer":"total"} además lo borra todo).
+   - El llenado es AUTÓNOMO: arranque a los 40 s + ping de vida en /health y en
+     el autoreparador (misma mecánica que Flash, con su propia pausa de 5 min).
+   ============================================================ */
+const FL_DOC = 'foreverland_estado';
+const FL_OBJETIVO = 100;
+const FL_PRECIO_MAX = 120;        /* regla de la casa de Alberto */
+const FL_COSTO_USD_MAX = 2.50;    /* con su fórmula (x2 + envío real) mantiene el precio bajo el tope */
+const FL_COSTO_USD_MIN = 0.30;    /* piso para no meter chatarra de centavos */
+const FL_ENVIO_USD_MAX = 4.50;    /* sólo sanidad: el filtro real es la fórmula del dueño (< $120).
+   Verificado en vivo: el envío CJ a MX de juguetes ligeros cuesta ~$2.8-3.5 USD
+   y combinado con costos baratos SÍ cabe bajo el tope (ej. $0.60 + $3.40 = $93.99). */
+const FL_MAX_POR_TANDA = 12;
+const FL_VUELTAS_MAX = 4;
+const FL_PAUSA_ENTRE_PINGS = 5 * 60 * 1000; /* mínimo entre tandas automáticas (5 min) */
+let flEnMarcha = false;
+let flUltimoIntento = 0;
+
+/* Palabras de juguetes (inglés, como las entiende CJ). Elegidas DISTINTAS entre
+   sí: la búsqueda de CJ con palabras parecidas regresa los mismos primeros
+   resultados, así que se alterna bien para llenar de variedad el slider. */
+const FL_KW = ['toy', 'plush toy', 'toy car', 'educational toy', 'doll',
+               'building blocks', 'puzzle', 'squishy toy', 'fidget toy',
+               'stuffed animal', 'dinosaur toy', 'baby toy', 'toy kitchen',
+               'bubble toy', 'wooden toy'];
+
+async function flLeeEstado() {
+    const d = await firestore.collection('config').doc(FL_DOC).get();
+    const v = d.exists ? (d.data() || {}) : {};
+    return {
+        CJ: parseInt(v.CJ, 10) || 0,
+        iCJ: parseInt(v.iCJ, 10) || 0,
+        vueltasCJ: parseInt(v.vueltasCJ, 10) || 0,
+        secosCJ: parseInt(v.secosCJ, 10) || 0,
+        paradoCJ: !!v.paradoCJ,
+        listo: !!v.listo,
+        sembrado: !!v.sembrado,
+        hashes: Array.isArray(v.hashes) ? v.hashes : [],
+        nombres: Array.isArray(v.nombres) ? v.nombres : [],
+        fechaInicio: v.fechaInicio || '',
+        ultimaTanda: v.ultimaTanda || ''
+    };
+}
+
+async function flGuardaEstado(est) {
+    await firestore.collection('config').doc(FL_DOC).set(est, { merge: true });
+}
+
+/* Envío REAL a México con CJ (el mismo cálculo del pipeline de lotes) */
+async function flEnvioUsd(vid) {
+    try {
+        const token = await getCJToken();
+        const r = await fetch(`${CJ_API_URL}/logistic/freightCalculate`, {
+            method: 'POST',
+            headers: { 'CJ-Access-Token': token, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ startCountryCode: 'CN', endCountryCode: 'MX', products: [{ quantity: 1, vid }] })
+        });
+        const d = await r.json();
+        const lf = Array.isArray(d && d.data) ? d.data : (((d && d.data) || {}).list || []);
+        const ok = (lf || []).filter(x => x && (parseFloat(x.logisticPrice) || 0) > 0)
+            .sort((a, b) => (parseFloat(a.logisticPrice) || 0) - (parseFloat(b.logisticPrice) || 0));
+        if (ok.length) return { usd: Math.round((parseFloat(ok[0].logisticPrice) || 0) * 100) / 100, metodo: String(ok[0].logisticName || '') };
+    } catch (e) { /* sin dato de envío: el candidato se descarta */ }
+    return null;
+}
+
+/* LA FÓRMULA DEL DUEÑO, verbatim: costo_mxn*2/0.95 + envio_mxn, redondeo .99 */
+async function flPrecioMxn(costoUsd, envioUsd) {
+    const tasa = await cjTasaUsdMxn();
+    const costoMxn = (parseFloat(costoUsd) || 0) * tasa;
+    const envioMxn = (parseFloat(envioUsd) > 0 ? parseFloat(envioUsd) : 0) * tasa;
+    return redondeo99((costoMxn * 2) / 0.95 + envioMxn);
+}
+
+/* UNA tanda de juguetes ForeverLand: 1 palabra, SOLO los que con la fórmula
+   del dueño quedan por debajo de $120 MXN */
+async function flTandaCJ(est, hashes, nombres) {
+    if (est.CJ >= FL_OBJETIVO) return { publicados: 0 };
+    if (est.paradoCJ) return { publicados: 0, nota: 'maximo alcanzado' };
+    let token = '';
+    try { token = await getCJToken(); } catch (eT) { token = ''; }
+    if (!token) return { publicados: 0, nota: 'sin token CJ' };
+    const kw = FL_KW[est.iCJ % FL_KW.length];
+    const pageNum = 1 + Math.floor(est.iCJ / FL_KW.length);
+    let publicados = 0, nota = '';
+    try {
+        const r = await fetch(`${CJ_API_URL}/product/list?productNameEn=${encodeURIComponent(kw)}&minPrice=${FL_COSTO_USD_MIN}&maxPrice=${FL_COSTO_USD_MAX}&pageNum=${pageNum}&pageSize=40`, { headers: { 'CJ-Access-Token': token } });
+        const d = await r.json();
+        const lista = (d && d.code === 200 && d.data && Array.isArray(d.data.list)) ? d.data.list : [];
+        if (!lista.length) nota = 'sin resultados';
+        for (const p of lista) {
+            if (est.CJ + publicados >= FL_OBJETIVO) break;
+            if (publicados >= FL_MAX_POR_TANDA) break;
+            /* [SKUFIX v9.1] el listado de CJ trae productSku/pid, NO sku/vid */
+            const pidL = String(p.pid || '').trim();
+            const skuL = String(p.productSku || p.sku || '').trim();
+            if (!pidL && !skuL) continue;
+            if (hashes.has(hashRefPid('CJ' + (pidL || skuL)))) continue;
+            let variantes = [], sku = skuL, precioUsd = 0, vidDef = '';
+            if (pidL) {
+                try {
+                    const qRes = await fetch(`${CJ_API_URL}/product/query?pid=${encodeURIComponent(pidL)}`, { headers: { 'CJ-Access-Token': token } });
+                    const qData = await qRes.json();
+                    const vs = ((qData.data || {}).variants || []);
+                    variantes = vs.slice(0, 40).filter(v => v.vid).map(v => ({
+                        vid: v.vid, sku: v.variantSku || '', key: v.variantKey || '',
+                        precio: parseFloat(v.variantSellPrice) || 0
+                    }));
+                    const ele = (sku && variantes.find(c => c.sku === sku)) || variantes[0];
+                    if (!ele || !(ele.precio > 0)) continue;
+                    vidDef = ele.vid;
+                    precioUsd = ele.precio;   /* el costo que de verdad se va a pedir */
+                    if (!sku) sku = ele.sku || String(ele.vid);
+                } catch (eV) { continue; }
+            }
+            if (!sku || !(precioUsd > 0)) continue;
+            if (precioUsd < FL_COSTO_USD_MIN || precioUsd > FL_COSTO_USD_MAX) continue;
+            if (hashes.has('SKU:' + sku)) continue;
+            if (await skuYaExiste(sku)) { hashes.add('SKU:' + sku); continue; }
+            /* envío REAL a México: la fórmula del dueño lo cobra DENTRO del precio */
+            const fr = await flEnvioUsd(vidDef);
+            if (!fr) continue;
+            if (fr.usd > FL_ENVIO_USD_MAX) continue;
+            const precio = await flPrecioMxn(precioUsd, fr.usd);
+            if (!(precio > 0 && precio < FL_PRECIO_MAX)) continue;
+            const nombre = String(p.productNameEn || p.productName || '').trim();
+            if (!nombre) continue;
+            const nl = flashLimpiaNombre(nombre);
+            if (!nl || nombres.has(nl)) continue;
+            const img = String(p.productImage || '');
+            if (!/^https:/.test(img) || /placehold|picsum|noimage/i.test(img)) continue;
+            const tasaAhora = await cjTasaUsdMxn();
+            const productoFinal = {
+                sku,
+                nombre: nombre.slice(0, 90),
+                descripcion: flashLimpiaHtml(p.productDescription).slice(0, 600) || nombre.slice(0, 240),
+                categoria: 'Juguetes',
+                precioFinal: precio,
+                precioOriginal: redondeo99(precio * 1.13),
+                precio6: redondeo99(precio * 6 * 0.9),
+                descuento: 12,
+                stock: parseInt(p.inventory, 10) > 0 ? parseInt(p.inventory, 10) : 50,
+                tipo: 'ForeverLand',
+                rating: 0,
+                imagenes: [img],
+                proveedor: 'Bonü',
+                refHash: hashRefPid('CJ' + (pidL || sku)),
+                costoEnvio: Math.round(fr.usd * tasaAhora * 100) / 100,
+                envioGratis: true,
+                tasaIVA: 16,
+                fechaAgregado: new Date().toISOString(),
+                foreverFuente: 'CJ'
+            };
+            const docRef = await firestore.collection('productos').add(productoFinal);
+            await firestore.collection('productos_priv').doc(docRef.id).set({
+                cjPid: pidL,
+                cjVidDefault: vidDef,
+                cjVariantes: variantes,
+                cjMapeo: vidDef ? 'auto' : 'sin-sku',
+                cjSku: sku,
+                skuPub: sku,
+                nombrePriv: nombre.slice(0, 90),
+                fechaPriv: new Date().toISOString()
+            }, { merge: true });
+            hashes.add(hashRefPid('CJ' + (pidL || sku)));
+            hashes.add('SKU:' + sku);
+            nombres.add(nl);
+            publicados++;
+        }
+    } catch (eCJ) { nota = String(eCJ.message || eCJ).slice(0, 90); }
+    est.iCJ++;
+    if (est.iCJ % FL_KW.length === 0) est.vueltasCJ++;
+    if (!publicados) est.secosCJ++; else est.secosCJ = 0;
+    if (est.secosCJ >= FL_KW.length || est.vueltasCJ > FL_VUELTAS_MAX) est.paradoCJ = true;
+    return { publicados, kw, nota };
+}
+
+/* Cuenta REAL de ForeverLand en la tienda */
+async function flConteoReal() {
+    const q = await firestore.collection('productos').where('tipo', '==', 'ForeverLand').get();
+    let cj = 0, caros = 0;
+    q.forEach(d => {
+        const v = d.data() || {};
+        if ((parseFloat(v.precioFinal) || 0) >= FL_PRECIO_MAX) { caros++; return; }
+        cj++;
+    });
+    return { CJ: cj, caros, total: cj };
+}
+
+/* Orquestador de tanda ForeverLand (misma mecánica que flashTanda) */
+async function flTanda() {
+    if (flEnMarcha) return { success: false, enMarcha: true, error: 'ya hay una tanda corriendo' };
+    if (!firestore) return { success: false, error: 'Firestore no disponible' };
+    flEnMarcha = true;
+    const t0 = Date.now();
+    try {
+        const est = await flLeeEstado();
+        /* la verdad siempre es lo que hay en Firestore */
+        try {
+            const real = await flConteoReal();
+            est.CJ = Math.max(est.CJ || 0, real.CJ);
+        } catch (eR) { /* sigue con el avance guardado */ }
+        const hashes = new Set(est.hashes);
+        const nombres = new Set(est.nombres);
+        if (!est.sembrado) {
+            await flashUsadosDeLaTienda(hashes, nombres);
+            est.sembrado = true;
+        }
+        const resCJ = await flTandaCJ(est, hashes, nombres);
+        est.CJ = (est.CJ || 0) + (resCJ.publicados || 0);
+        if (est.CJ >= FL_OBJETIVO) est.listo = true;
+        est.hashes = [...hashes].slice(0, 3000);
+        est.nombres = [...nombres].slice(0, 2000);
+        est.ultimaTanda = new Date().toISOString();
+        await flGuardaEstado(est);
+        if (resCJ.publicados) invalidarCacheProductos();
+        return {
+            success: true,
+            CJ: est.CJ, objetivo: FL_OBJETIVO,
+            listo: !!est.listo, paradoCJ: !!est.paradoCJ,
+            tandaCJ: resCJ.publicados, palabra: resCJ.kw,
+            notas: [resCJ.nota].filter(Boolean),
+            ms: Date.now() - t0
+        };
+    } catch (e) {
+        console.error('[FOREVERLAND] error en tanda:', e.message);
+        return { success: false, error: String(e.message || e).slice(0, 200) };
+    } finally {
+        flEnMarcha = false;
+    }
+}
+
+/* Ping de vida de ForeverLand: si faltan juguetes y pasó la pausa, una tanda */
+function flAutoPing() {
+    if (!firestore || flEnMarcha) return;
+    const ahora = Date.now();
+    if (ahora - flUltimoIntento < FL_PAUSA_ENTRE_PINGS) return;
+    flUltimoIntento = ahora;
+    flLeeEstado().then(est => {
+        if (est.listo) return;
+        console.log('[FOREVERLAND] ping de vida: lanzo tanda (Juguetes ' + est.CJ + '/' + FL_OBJETIVO + ')');
+        return flTanda();
+    }).catch(eF => {
+        if (/RESOURCE_EXHAUSTED|Quota|exhausted/i.test(String(eF && eF.message))) {
+            flUltimoIntento = Date.now() + 30 * 60 * 1000;
+            console.log('[FOREVERLAND] cuota de Firebase agotada: pauso 30 minutos');
+        }
+    });
+}
+
+/* Limpieza de ForeverLand viejos caros (regla: todo < $120) */
+async function flLimpiezaViejos() {
+    if (!firestore) return 0;
+    const q = await firestore.collection('productos').where('tipo', '==', 'ForeverLand').get();
+    const borrar = [];
+    q.forEach(d => {
+        const v = d.data() || {};
+        if ((parseFloat(v.precioFinal) || 0) >= FL_PRECIO_MAX) borrar.push(d.id);
+    });
+    for (let i = 0; i < borrar.length; i += 400) {
+        const batch = firestore.batch();
+        borrar.slice(i, i + 400).forEach(id => batch.delete(firestore.collection('productos').doc(id)));
+        await batch.commit();
+    }
+    return borrar.length;
+}
+
+/* Arranque ForeverLand: limpieza + primera tanda (40 s después de abrir) */
+async function flArranque() {
+    try {
+        if (!firestore) return;
+        const n = await flLimpiezaViejos();
+        if (n) {
+            console.log('[FOREVERLAND] limpieza de arranque: ' + n + ' ForeverLand con precio >= 120 eliminados');
+            invalidarCacheProductos();
+        }
+        const est = await flLeeEstado();
+        if (!est.listo) {
+            console.log('[FOREVERLAND] arranque: Juguetes ' + est.CJ + '/' + FL_OBJETIVO + ' -> primera tanda');
+            await flTanda();
+        }
+    } catch (e) {
+        console.log('[FOREVERLAND] arranque pendiente: ' + (e && e.message));
+    }
+}
+setTimeout(() => { try { flArranque(); } catch (eFL) { /* silencioso */ } }, 40000);
+
+/* Endpoints del dueño (x-clave) */
+app.post('/admin-foreverland-tanda', async (req, res) => {
+    if (!flashClaveOk(req) && !(await esAdminReq(req))) return res.status(403).json({ success: false, error: 'No autorizado' });
+    res.json(await flTanda());
+});
+
+app.get('/admin-foreverland-estado', async (req, res) => {
+    if (!flashClaveOk(req) && !(await esAdminReq(req))) return res.status(403).json({ success: false, error: 'No autorizado' });
+    try {
+        if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
+        const est = await flLeeEstado();
+        const real = await flConteoReal();
+        res.json({
+            success: true,
+            objetivo: FL_OBJETIVO,
+            estado: { CJ: est.CJ, listo: est.listo, paradoCJ: est.paradoCJ, vueltasCJ: est.vueltasCJ, ultimaTanda: est.ultimaTanda },
+            real,
+            version: 'FOREVERLAND v9.2 2026-12-14'
+        });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+app.post('/admin-foreverland-rehacer', async (req, res) => {
+    if (!flashClaveOk(req) && !(await esAdminReq(req))) return res.status(403).json({ success: false, error: 'No autorizado' });
+    try {
+        if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
+        const total = (req.body || {}).rehacer === 'total';
+        let ids = [];
+        if (total) {
+            const q = await firestore.collection('productos').where('tipo', '==', 'ForeverLand').get();
+            q.forEach(d => ids.push(d.id));
+            for (let i = 0; i < ids.length; i += 400) {
+                const batch = firestore.batch();
+                ids.slice(i, i + 400).forEach(id => batch.delete(firestore.collection('productos').doc(id)));
+                await batch.commit();
+            }
+        }
+        await firestore.collection('config').doc(FL_DOC).set({
+            CJ: 0, iCJ: 0, vueltasCJ: 0, secosCJ: 0, paradoCJ: false, listo: false, sembrado: false,
+            hashes: [], nombres: [], fechaInicio: new Date().toISOString(), ultimaTanda: ''
+        });
+        res.json({ success: true, mensaje: 'avance reiniciado', foreverlandEliminados: total ? ids.length : 0 });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+/* ========== [FOREVERLAND 2026-12-14] fin ========== */
+
 
 
 /* ============================================================
@@ -7792,6 +8158,7 @@ function autoreparadorPing() {
             AUTOREPARADOR.fallos = 0;
             AUTOREPARADOR.exito++;
             try { flashAutoPing(); } catch (eF) { /* silencioso */ }
+            try { flAutoPing(); } catch (eFL) { /* silencioso */ }
             console.log(`[AUTOREPARADOR] ping OK en ${Date.now() - t0}ms (total #${AUTOREPARADOR.exito})`);
         } else {
             AUTOREPARADOR.fallos++;
