@@ -2986,7 +2986,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v9.5-SOLO-JUGUETES 2026-12-14',
+    version: 'v9.8-TEXTOS-IA 2026-12-14',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -3323,6 +3323,23 @@ async function cjAutoPedido(orderId) {
     const faltantes = [];
     for (const it of items) {
         try {
+            /* [SEED-FLASH v9.6] los productos semilla Flash viven SOLO en el HTML
+               (para que el slider se vea aunque Firestore esté sin cuota) y traen
+               la variante CJ DENTRO del id: seedflash-<vid>. Así el pedido
+               automático los manda a CJ igual que cualquier otro producto. */
+            if (String(it.id || '').startsWith('seedflash-')) {
+                const vidSeed = String(it.id).slice('seedflash-'.length);
+                if (/^\d{6,}$/.test(vidSeed)) {
+                    lineas.push({
+                        vid: vidSeed,
+                        quantity: Math.min(30, parseInt(it.cantidad, 10) || 1),
+                        storeProductName: String(it.nombre || '').slice(0, 200)
+                    });
+                    continue;
+                }
+                faltantes.push(String(it.nombre || it.id).slice(0, 60));
+                continue;
+            }
             const priv = await leePriv(it.id);
             const vid = priv.cjVidDefault || '';
             if (vid) {
@@ -7119,6 +7136,258 @@ function flashLimpiaHtml(x) {
         .replace(/\s+/g, ' ').trim();
 }
 
+/* ===== [IA-TEXTOS v9.8] Nombres y descripciones en espanol para el llenado
+   automatico (pedido de Alberto: nada de nombres ni textos en ingles en la tienda).
+   1) flashNombreEs: traduce el titulo del proveedor con diccionario EN->ES.
+   2) flashDescripcionEs: descripcion natural en espanol (2-3 frases) con plantillas
+      variadas por familia; el texto definitivo lo pule la IA del agente despues
+      (los docs llevan textoAuto:true para que el agente sepa cuales debe reescribir). */
+
+const NOMBRES_ES_DIC = {
+    'smart': 'Inteligente', 'wireless': 'Inalámbrico', 'bluetooth': 'Bluetooth', 'rechargeable': 'Recargable',
+    'portable': 'Portátil', 'mini': 'Mini', 'electric': 'Eléctrico', 'digital': 'Digital', 'automatic': 'Automático',
+    'magnetic': 'Magnético', 'adjustable': 'Ajustable', 'foldable': 'Plegable', 'folding': 'Plegable',
+    'waterproof': 'Impermeable', 'stainless': 'Inoxidable', 'steel': 'Acero', 'silicone': 'Silicón',
+    'watch': 'Reloj', 'earbuds': 'Audífonos', 'earphone': 'Audífonos', 'headphones': 'Audífonos',
+    'headset': 'Audífonos', 'speaker': 'Bocina', 'phone': 'Celular', 'smartphone': 'Celular',
+    'charger': 'Cargador', 'cable': 'Cable', 'case': 'Funda', 'cover': 'Funda', 'holder': 'Soporte',
+    'stand': 'Base', 'mount': 'Soporte', 'bracket': 'Soporte', 'strap': 'Correa', 'band': 'Correa',
+    'power bank': 'Batería portátil', 'camera': 'Cámara', 'drone': 'Dron', 'projector': 'Proyector',
+    'keyboard': 'Teclado', 'mouse': 'Mouse', 'laptop': 'Laptop', 'tablet': 'Tablet', 'console': 'Consola',
+    'controller': 'Control', 'gamepad': 'Control', 'gaming': 'Para juego', 'led': 'LED',
+    'light': 'Luz', 'lights': 'Luces', 'lamp': 'Lámpara', 'bulb': 'Bombillo', 'string': 'Serie',
+    'solar': 'Solar', 'garden': 'Jardín', 'outdoor': 'Exterior', 'indoor': 'Interior',
+    'night': 'Nocturna', 'alarm': 'Alarma', 'clock': 'Reloj', 'humidifier': 'Humidificador',
+    'diffuser': 'Difusor', 'purifier': 'Purificador', 'heater': 'Calentador', 'fan': 'Ventilador',
+    'massager': 'Masajeadora', 'massage': 'Masaje', 'scale': 'Báscula', 'thermometer': 'Termómetro',
+    'pressure': 'Presión', 'monitor': 'Monitor', 'fitness': 'Fitness', 'sport': 'Deportivo',
+    'running': 'Correr', 'yoga': 'Yoga', 'gym': 'Gimnasio', 'resistance': 'Resistencia',
+    'dumbbell': 'Mancuerna', 'jump rope': 'Cuerda para saltar',
+    'dress': 'Vestido', 'blouse': 'Blusa', 'shirt': 'Camisa', 't-shirt': 'Playera', 'tshirt': 'Playera',
+    'pants': 'Pantalón', 'jeans': 'Pantalón', 'shorts': 'Shorts', 'leggings': 'Leggings',
+    'skirt': 'Falda', 'jacket': 'Chamarra', 'coat': 'Abrigo', 'hoodie': 'Sudadera', 'sweater': 'Suéter',
+    'cardigan': 'Chaqueta tejida', 'vest': 'Chaleco', 'suit': 'Traje', 'blazer': 'Saco',
+    'underwear': 'Ropa interior', 'bra': 'Sostén', 'pajamas': 'Pijama', 'socks': 'Calcetines',
+    'shapewear': 'Faja modeladora', 'waist': 'Cintura', 'trainer': 'Entrenador', 'bodysuit': 'Body',
+    'swimwear': 'Traje de baño', 'bikini': 'Bikini', 'swimsuit': 'Traje de baño', 'towel': 'Toalla',
+    'shoes': 'Zapatos', 'sneakers': 'Tenis', 'sandals': 'Sandalias', 'slippers': 'Pantuflas',
+    'boots': 'Botas', 'heels': 'Tacones', 'loafers': 'Mocasines', 'slides': 'Sandalias',
+    'insoles': 'Plantillas', 'size': 'Talla', 'shoe': 'Zapato',
+    'bag': 'Bolsa', 'handbag': 'Bolso', 'backpack': 'Mochila', 'shoulder': 'De hombro',
+    'crossbody': 'Bandolera', 'wallet': 'Cartera', 'purse': 'Bolso', 'luggage': 'Maleta',
+    'belt': 'Cinturón', 'scarf': 'Bufanda', 'gloves': 'Guantes', 'beanie': 'Gorrito',
+    'cap': 'Gorra', 'hat': 'Sombrero', 'sunglasses': 'Lentes de sol', 'glasses': 'Lentes',
+    'eyewear': 'Lentes', 'jewelry': 'Joyería', 'necklace': 'Collar', 'earrings': 'Aretes',
+    'bracelet': 'Pulsera', 'ring': 'Anillo', 'watch band': 'Correa de reloj', 'hair': 'Cabello',
+    'comb': 'Peine', 'brush': 'Brocha', 'clip': 'Pinza', 'scrunchie': 'Liga de tela', 'bun': 'Chongo',
+    'makeup': 'Maquillaje', 'lipstick': 'Labial', 'mascara': 'Máscara', 'eyeliner': 'Delineador',
+    'foundation': 'Base', 'powder': 'Polvo', 'palette': 'Paleta', 'nail': 'Uñas', 'file': 'Lima',
+    'serum': 'Suero facial', 'cream': 'Crema', 'lotion': 'Loción', 'skincare': 'Cuidado de la piel',
+    'face': 'Facial', 'facial': 'Facial', 'body': 'Corporal', 'sunscreen': 'Protector solar',
+    'toner': 'Tónico', 'cleanser': 'Limpiador', 'mask': 'Mascarilla', 'perfume': 'Perfume',
+    'fragrance': 'Fragancia', 'roller': 'Rodillo', 'gua sha': 'Gua sha', 'trimmer': 'Recortadora',
+    'clipper': 'Máquina de cortar', 'dryer': 'Secadora', 'straightener': 'Plancha', 'curler': 'Rizador',
+    'steamer': 'Vaporera', 'iron': 'Plancha', 'epilator': 'Depiladora', 'shaver': 'Rasuradora',
+    'kitchen': 'Cocina', 'cookware': 'Batería de cocina', 'pan': 'Sartén', 'pot': 'Olla',
+    'knife': 'Cuchillo', 'knives': 'Cuchillos', 'knife set': 'Juego de cuchillos', 'cutlery': 'Cubiertos',
+    'spoon': 'Cuchara', 'spoons': 'Cucharas', 'fork': 'Tenedor', 'chopsticks': 'Palillos',
+    'slicer': 'Rebanadora', 'peeler': 'Pelador', 'grater': 'Rallador', 'cutter': 'Cortador',
+    'opener': 'Abrelatas', 'can': 'Lata', 'jar': 'Frasco', 'bottle': 'Botella', 'mug': 'Taza',
+    'cup': 'Vaso', 'straw': 'Popote', 'lunch': 'Lonchera', 'box': 'Caja', 'container': 'Contenedor',
+    'storage': 'Organizador', 'organizer': 'Organizador', 'rack': 'Estante', 'shelf': 'Estante',
+    'shelves': 'Estantería', 'hook': 'Gancho', 'hanger': 'Gancho para ropa', 'drawer': 'Cajón',
+    'air fryer': 'Freidora de aire', 'blender': 'Licuadora', 'juicer': 'Extractor', 'mixer': 'Batidora',
+    'coffee': 'Café', 'espresso': 'Espresso', 'kettle': 'Hervidor', 'toaster': 'Tostador',
+    'sealer': 'Selladora', 'vacuum': 'Aspiradora', 'dispenser': 'Dispensador', 'sprayer': 'Rociador',
+    'soap': 'Jabón', 'shampoo': 'Champú', 'toothbrush': 'Cepillo dental', 'bathroom': 'Baño',
+    'bath': 'Baño', 'shower': 'Regadera', 'drain': 'Drenaje', 'toilet': 'Inodoro',
+    'pillow': 'Almohada', 'blanket': 'Cobija', 'quilt': 'Edredón', 'sheet': 'Sábana',
+    'curtain': 'Cortina', 'rug': 'Alfombra', 'mat': 'Tapete', 'carpet': 'Alfombra',
+    'plant': 'Planta', 'planter': 'Maceta', 'pot holder': 'Agarradera', 'apron': 'Mandil',
+    'toy': 'Juguete', 'toys': 'Juguetes', 'kids': 'Niños', 'children': 'Niños', 'girls': 'Niñas',
+    'boys': 'Niños', 'baby': 'Bebé', 'doll': 'Muñeca', 'plush': 'Peluche', 'stuffed': 'Peluche',
+    'animal': 'Animal', 'bear': 'Oso', 'bunny': 'Conejo', 'cat': 'Gato', 'dog': 'Perro',
+    'puppy': 'Cachorro', 'cartoon': 'Caricatura', 'anime': 'Anime', 'figure': 'Figura',
+    'action figure': 'Figura de acción', 'puzzle': 'Rompecabezas', 'blocks': 'Bloques',
+    'building blocks': 'Bloques de armar', 'lego': 'Bloques', 'brick': 'Bloques', 'board game': 'Juego de mesa',
+    'card game': 'Baraja', 'chess': 'Ajedrez', 'dice': 'Dado', 'rc': 'Control remoto',
+    'remote': 'Control', 'control': 'Control', 'racing': 'Carreras', 'track': 'Pista',
+    'cars': 'Carritos', 'train': 'Tren', 'rocket': 'Cohete', 'robot': 'Robot', 'stem': 'Educativo',
+    'educational': 'Educativo', 'learning': 'Aprendizaje', 'montessori': 'Montessori',
+    'sensory': 'Sensorial', 'fidget': 'Antiestrés', 'squishy': 'Blandito', 'slime': 'Slime',
+    'bubble': 'Burbujas', 'balloon': 'Globo', 'kite': 'Cometa', 'jumping': 'Saltarín',
+    'bounce': 'Rebote', 'swing': 'Columpio', 'slide': 'Resbaladilla', 'sandbox': 'Arena',
+    'water gun': 'Pistola de agua', 'bubble gun': 'Pistola de burbujas', 'launcher': 'Lanzador',
+    'gun': 'Lanzador', 'dart': 'Dardo', 'bow': 'Arco', 'arrow': 'Flecha', 'yoyo': 'Yoyó',
+    'drawing': 'Dibujo', 'painting': 'Pintura', 'coloring': 'Colorear', 'crayons': 'Crayones',
+    'markers': 'Marcadores', 'pen': 'Pluma', 'pencil': 'Lápiz', 'notebook': 'Cuaderno',
+    'sticker': 'Calcomanía', 'stickers': 'Calcomanías', 'tattoo': 'Tatuaje temporal',
+    'school': 'Escolar', 'party': 'Fiesta', 'birthday': 'Cumpleaños', 'christmas': 'Navidad',
+    'halloween': 'Halloween', 'valentine': 'San Valentín', 'gift': 'Regalo', 'decor': 'Decoración',
+    'decoration': 'Decoración', 'ornament': 'Adorno', 'tree': 'Árbol', 'wreath': 'Corona',
+    'garland': 'Guirnalda', 'santa': 'Santa', 'pet': 'Mascota', 'pets': 'Mascotas',
+    'collar': 'Collar mascota', 'leash': 'Correa mascota', 'grooming': 'Aseo', 'litter': 'Arena gatuna',
+    'feeder': 'Comedero', 'waterer': 'Bebedero', 'bed': 'Cama', 'clothes': 'Ropa',
+    'car': 'Auto', 'vehicles': 'Autos', 'bike': 'Bicicleta', 'bicycle': 'Bicicleta',
+    'motorcycle': 'Motocicleta', 'helmet': 'Casco', 'tire': 'Llanta', 'wheel': 'Rueda',
+    'tool': 'Herramienta', 'tools': 'Herramientas', 'tool set': 'Juego de herramientas',
+    'screwdriver': 'Desarmador', 'drill': 'Taladro', 'wrench': 'Llave', 'plier': 'Pinza',
+    'hammer': 'Martillo', 'tape': 'Cinta', 'measure': 'Medición', 'tape measure': 'Flexómetro',
+    'flashlight': 'Linterna', 'lantern': 'Farol', 'torch': 'Antorcha', 'compass': 'Brújula',
+    'camping': 'Campamento', 'fishing': 'Pesca', 'golf': 'Golf', 'basketball': 'Basquetbol',
+    'soccer': 'Futbol', 'football': 'Futbol americano', 'baseball': 'Beisbol', 'tennis': 'Tenis',
+    'swimming': 'Natación', 'goggles': 'Goggles', 'earplug': 'Tapones', 'women': 'Mujer',
+    'men': 'Hombre', 'woman': 'Mujer', 'man': 'Hombre', 'unisex': 'Unisex', 'male': 'Hombre',
+    'female': 'Mujer', 'summer': 'Verano', 'winter': 'Invierno', 'autumn': 'Otoño', 'spring': 'Primavera',
+    'thermal': 'Térmico', 'warm': 'Abrigador', 'cooling': 'Refrescante', 'breathable': 'Transpirable',
+    'cotton': 'Algodón', 'leather': 'Piel', 'velvet': 'Terciopelo', 'mesh': 'Malla',
+    'sleeve': 'Manga', 'sleeveless': 'Sin mangas', 'long': 'Largo', 'short': 'Corto',
+    'large': 'Grande', 'small': 'Pequeño', 'big': 'Grande', 'high': 'Alto', 'low': 'Bajo',
+    'new': '', 'hot': '', 'sale': '', 'dropshipping': '', 'dropship': '', 'shipping': 'Envío',
+    'free': 'Gratis', 'fast': 'Rápido', 'gift': 'Regalo', 'style': 'Estilo', 'fashion': 'Moda',
+    'trendy': 'En tendencia', 'classic': 'Clásico', 'retro': 'Retro', 'vintage': 'Vintage',
+    'kawaii': 'Kawaii', 'aesthetic': 'Estético', 'luxury': 'Lujo', 'premium': 'Premium',
+    'set': 'Set', 'pack': 'Pack', 'kit': 'Kit', 'pcs': 'pzas', 'piece': 'Pieza', 'pieces': 'Piezas',
+    'color': 'Color', 'colors': 'Colores', 'size chart': 'Guía de tallas', 'usb': 'USB',
+    'type-c': 'Tipo-C', 'type c': 'Tipo-C', 'mah': 'mAh', 'watt': 'Watts', 'watts': 'Watts',
+    'inch': 'Pulgadas', 'cm': 'cm', 'mm': 'mm', 'ml': 'ml', 'l': 'L', 'kg': 'kg', 'g': 'g',
+    'for': 'para', 'with': 'con', 'and': 'y', 'of': 'de', 'the': '', 'in': 'en', 'on': 'en',
+    /* [IA-TEXTOS v9.8-b] segunda tanda de palabras muy frecuentes en titulos */
+    'call': 'Llamada', 'calling': 'Llamadas', 'air': 'Aire', 'home': 'Hogar', 'house': 'Casa',
+    'furniture': 'Muebles', 'vegetable': 'Verduras', 'vegetables': 'Verduras', 'fruit': 'Fruta',
+    'fruits': 'Frutas', 'heaters': 'Calentadores', 'warming': 'Calefacción', 'warm': 'Abrigador',
+    'screen': 'Pantalla', 'display': 'Pantalla', 'touch': 'Táctil', 'button': 'Botón', 'lock': 'Candado',
+    'door': 'Puerta', 'wall': 'Pared', 'window': 'Ventana', 'desk': 'Escritorio', 'table': 'Mesa',
+    'mirror': 'Espejo', 'frame': 'Marco', 'photo': 'Foto', 'poster': 'Póster',
+    'fridge': 'Refrigerador', 'refrigerator': 'Refrigerador', 'microwave': 'Microondas', 'oven': 'Horno',
+    'stove': 'Estufa', 'cooking': 'Cocinar', 'cook': 'Cocinar', 'food': 'Comida', 'bread': 'Pan',
+    'cake': 'Pastel', 'mold': 'Molde', 'baking': 'Hornear', 'pastry': 'Repostería', 'candy': 'Dulces',
+    'spice': 'Especias', 'spices': 'Especias', 'sauce': 'Salsa', 'oil': 'Aceite', 'vinegar': 'Vinagre',
+    'panties': 'Calzones', 'briefs': 'Calzones', 'thong': 'Tanga', 'lingerie': 'Lencería',
+    'pajama': 'Pijama', 'robe': 'Bata', 'sweatshirt': 'Sudadera', 'pullover': 'Suéter',
+    'jumpsuit': 'Mono', 'overalls': 'Overol', 'denim': 'Mezclilla', 'flannel': 'Franela',
+    'lace': 'Encaje', 'silk': 'Seda', 'wool': 'Lana', 'fleece': 'Polar', 'zipper': 'Cierre',
+    'pocket': 'Bolsillo', 'gamer': 'Gamer', 'microphone': 'Micrófono', 'mic': 'Micrófono',
+    'webcam': 'Cámara web', 'tripod': 'Trípode', 'selfie stick': 'Pal selfie',
+    'vehicle': 'Vehículo', 'dashboard': 'Tablero', 'steering': 'Volante', 'seat': 'Asiento',
+    'wiper': 'Limpiaparabrisas', 'inverter': 'Inversor', 'radio': 'Radio', 'antenna': 'Antena',
+    'lashes': 'Pestañas', 'eyelash': 'Pestañas', 'brows': 'Cejas', 'eyebrow': 'Ceja',
+    'blush': 'Rubor', 'concealer': 'Corrector', 'glitter': 'Brillantina', 'matte': 'Mate',
+    'black': 'Negro', 'white': 'Blanco', 'red': 'Rojo', 'pink': 'Rosa', 'blue': 'Azul',
+    'green': 'Verde', 'yellow': 'Amarillo', 'purple': 'Morado', 'gray': 'Gris', 'grey': 'Gris',
+    'brown': 'Café', 'beige': 'Beige', 'gold': 'Dorado', 'silver': 'Plateado', 'transparent': 'Transparente',
+    'smartwatch': 'Reloj inteligente', 'smart watch': 'Reloj inteligente',
+    'replacement': 'Repuesto', 'refill': 'Recambio', 'filter': 'Filtro', 'filters': 'Filtros',
+    'battery': 'Batería', 'batteries': 'Baterías', 'adapter': 'Adaptador', 'plug': 'Enchufe',
+    'socket': 'Enchufe', 'cord': 'Cable', 'wire': 'Cable', 'connector': 'Conector',
+    'fuse': 'Fusible', 'switch': 'Interruptor', 'sensor': 'Sensor', 'module': 'Módulo',
+    'round': 'Redondo', 'square': 'Cuadrado', 'heart': 'Corazón', 'star': 'Estrella',
+    'moon': 'Luna', 'sun': 'Sol', 'cloud': 'Nube', 'rainbow': 'Arcoíris', 'flower': 'Flor',
+    'butterfly': 'Mariposa', 'unicorn': 'Unicornio', 'dinosaur': 'Dinosaurio', 'dragon': 'Dragón',
+    'shark': 'Tiburón', 'whale': 'Ballena', 'horse': 'Caballo', 'pig': 'Cerdo', 'cow': 'Vaca',
+    'duck': 'Pato', 'frog': 'Rana', 'turtle': 'Tortuga', 'penguin': 'Pingüino', 'fox': 'Zorro',
+    'lion': 'León', 'tiger': 'Tigre', 'elephant': 'Elefante', 'monkey': 'Mono', 'sloth': 'Perezoso',
+    'cactus': 'Cactus', 'mushroom': 'Hongo', 'avocado': 'Aguacate', 'pineapple': 'Piña',
+    'strawberry': 'Fresa', 'cherry': 'Cereza', 'watermelon': 'Sandía', 'lemon': 'Limón',
+    'banana': 'Plátano', 'grape': 'Uva', 'peach': 'Durazno', 'owl': 'Búho', 'bee': 'Abeja',
+    'sticker': 'Calcomanía', 'gaming chair': 'Silla gamer', 'boat': 'Barco', 'plane': 'Avión',
+    'ship': 'Barco', 'tank': 'Tanque', 'bus': 'Camión', 'truck': 'Camión', 'ambulance': 'Ambulancia',
+    'police': 'Policía', 'fire': 'Bombero', 'rescue': 'Rescate', 'army': 'Militar',
+    'knife sharpener': 'Afilador', 'scissors': 'Tijeras', 'tweezers': 'Pinza', 'needle': 'Aguja',
+    'thread': 'Hilo', 'sewing': 'Costura', 'knitting': 'Tejido', 'yarn': 'Estambre',
+    'umbrella': 'Sombrilla', 'raincoat': 'Impermeable', 'poncho': 'Poncho', 'hammock': 'Hamaca',
+    'bbq': 'Asador', 'grill': 'Parrilla', 'picnic': 'Pícnic', 'beach': 'Playa', 'pool': 'Alberca',
+    'party favor': 'Recuerdito', 'candle': 'Vela', 'candles': 'Velas', 'incense': 'Incienso',
+    'vase': 'Florero', 'basket': 'Canasta', 'hamper': 'Cesta', 'bin': 'Basurero', 'trash': 'Basura',
+    'clock': 'Reloj', 'watch band': 'Correa de reloj', 'bracelet': 'Pulsera',
+    'hair clip': 'Pinza de cabello', 'hair band': 'Liga de cabello', 'headband': 'Diadema',
+    'ponytail': 'Cola de caballo', 'wig': 'Peluca', 'extension': 'Extensión',
+    'knitted': 'Tejido', 'teddy': 'Osito', 'protein': 'Proteína', 'shake': 'Batido',
+    'stirrer': 'Mezcladora', 'sleeve': 'Manga', 'best': '', 'seller': '', 'bestseller': '',
+    'mens': 'Hombre', 'womens': 'Mujer', 'stainless steel': 'Acero inoxidable'
+};
+
+function flashNombreEs(nombre) {
+    let t = ' ' + String(nombre || '').replace(/[\u2019']/g, '').trim() + ' ';
+    /* 1) frases largas primero (power bank, air fryer, knife set, smart watch...) */
+    const llaves = Object.keys(NOMBRES_ES_DIC).sort((a, b) => b.length - a.length);
+    for (const en of llaves) {
+        if (!en.includes(' ') && !en.includes('-')) continue;
+        const rx = new RegExp('(^|[^A-Za-z])' + en.replace(/-/g, '[- ]') + '($|[^A-Za-z])', 'i');
+        if (rx.test(t)) t = t.replace(rx, (m, a, b) => a + NOMBRES_ES_DIC[en] + b);
+    }
+    /* 2) palabra por palabra (con plural inteligente: heaters -> calentadores) */
+    const partes = t.split(/\s+/).map(tok => {
+        if (!tok || !/^[A-Za-z][A-Za-z.-]*$/.test(tok)) return tok;
+        const lim = tok.toLowerCase().replace(/\./g, '');
+        if (lim in NOMBRES_ES_DIC) return NOMBRES_ES_DIC[lim] || '';
+        if (lim.length > 3 && lim.endsWith('s')) {
+            const base = lim.slice(0, -1);
+            if (base in NOMBRES_ES_DIC && NOMBRES_ES_DIC[base]) {
+                const es = NOMBRES_ES_DIC[base];
+                return es + (/^[A-Za-z]*$/.test(es) ? (/[aeiou]$/.test(es) ? 's' : 'es') : 's');
+            }
+        }
+        return tok;
+    }).filter(x => x !== '');
+    t = partes.join(' ');
+    /* 3) capitalizacion correcta (soporta acentos) y conectores en minuscula */
+    t = t.toLowerCase().split(/\s+/).map((w, i) => {
+        if (!w) return w;
+        if (i > 0 && ['de', 'del', 'y', 'con', 'para', 'en', 'la', 'el', 'los', 'las', 'un', 'una'].includes(w)) return w;
+        return w.charAt(0).toUpperCase() + w.slice(1);
+    }).join(' ').replace(/\s+/g, ' ').trim();
+    return t.slice(0, 80);
+}
+
+const PLANTILLAS_ES = {
+    juguetes: [
+        'Diseñado para las manos pequeñas: entretiene por horas y despierta la imaginación. Materiales resistentes y seguros para el juego de todos los días, ideal para cumpleaños o para sorprender sin motivo.',
+        'Un juguete que se vuelve favorito rápido: fácil de usar, seguro y con detalles que encantan a niños y niñas. Perfecto para regalar, para jugar en casa o llevar de paseo.',
+        'Diversión garantizada desde el primer momento. Ayuda a la imaginación y a las habilidades motoras mientras los peques juegan libres; resiste el uso diario sin desmoronarse.'
+    ],
+    tech: [
+        'Se vuelve indispensable desde el primer día: funciona sencillo, responde rápido y se conecta sin complicaciones. Un gadget práctico que resuelve algo real de tu rutina sin ser una inversión enorme.',
+        'Pensado para acompañarte a diario: cómodo, útil y fácil de configurar. La diferencia se nota en cuanto lo usas; perfecto para ti o para regalar a quien ama la tecnología.',
+        'Práctico y bien terminado. Hace exactamente lo que promete y ahorra tiempo cada día; se ve elegante sobre el escritorio, la sala o donde lo pongas.'
+    ],
+    hogar: [
+        'Práctico y fácil de usar, este artículo de hogar se vuelve indispensable desde el primer día. Diseño pensado para durar y facilitar tus rutinas, con acabado limpio que se ve bien en cualquier espacio.',
+        'Ahorra tiempo y esfuerzo en las tareas de todos los días. Resistente, fácil de limpiar y con un tamaño justo: lo usarás una y otra vez sin pensarlo.',
+        'El detalle que le falta a tu casa: útil, bonito y a precio accesible. Funciona tal cual esperabas y se nota la calidad al tocarlo; ideal también como regalito.'
+    ],
+    moda: [
+        'Cómodo, versátil y con un estilo que combina con todo. Pensado para uso diario, se ajusta a tu ritmo y mantiene buena apariencia lavada tras lavada. Una prenda que vas a querer usar una y otra vez.',
+        'El básico que nunca falla: tela agradable, buen corte y un acabado limpio. Combina con todo tu guardarropa y funciona igual para salir que para estar en casa.',
+        'Se siente de más precio del que cuesta. Ajuste bonito, material fresco y un estilo que no pasa de moda; pídelo en tu talla y úsalo todo el año.'
+    ],
+    belleza: [
+        'Fácil de usar desde el primer día y con resultados que se notan. Textura agradable, acabado limpio y un formato ideal para llevar contigo o regalar.',
+        'Se siente ligero, huele rico y hace su trabajo sin complicaciones. Perfecto para tu rutina diaria; una buena manera de consentirte sin gastar de más.',
+        'El detalle que marca la diferencia: práctico, bien terminado y con resultados de primera. Ideal para uso diario o para sorprender a alguien especial.'
+    ],
+    general: [
+        'Producto elegido por su relación calidad-precio: cumple lo que promete, se siente resistente y llega listo para usarse. Ideal para ti o para regalar, con envío gratis a todo México.',
+        'Sencillo, útil y bien terminado. Resuelve lo que necesitas sin complicaciones y aguanta el uso diario; una compra que no te va a decepcionar.',
+        'Justo lo que buscabas a precio accesible: funciona tal cual la descripción, con acabados limpios y material resistente. Envío gratis a todo México para estrenarlo sin esperar más.'
+    ]
+};
+
+function flashDescripcionEs(nombre, categoria) {
+    const cat = String(categoria || '').toLowerCase();
+    let fam = PLANTILLAS_ES.general;
+    if (/juguete|peluche|niñ/.test(cat)) fam = PLANTILLAS_ES.juguetes;
+    else if (/tecnolog|celular|tablet|laptop|gadget|bocina|aud/.test(cat)) fam = PLANTILLAS_ES.tech;
+    else if (/hogar|cocina|jard|luces|electro|auto|herram|mascota/.test(cat)) fam = PLANTILLAS_ES.hogar;
+    else if (/ropa|calzado|bolsas|joyer|lentes|moda|accesorio/.test(cat)) fam = PLANTILLAS_ES.moda;
+    else if (/belleza|maquillaje|crema|perfume|salud|suplement/.test(cat)) fam = PLANTILLAS_ES.belleza;
+    const s = (String(nombre || '') + '|' + Math.floor(Math.random() * 1000));
+    let h = 0;
+    for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+    return fam[Math.abs(h) % fam.length];
+}
+
+
 async function flashLeeEstado() {
     const d = await firestore.collection('config').doc(FLASH_DOC).get();
     const v = d.exists ? (d.data() || {}) : {};
@@ -7238,8 +7507,9 @@ async function flashTandaAE(est, hashes, nombres) {
                 const categoria = normalizarCategoriaOficial(kw.cat, nombre, '');
                 const productoFinal = {
                     sku,
-                    nombre: nombre.slice(0, 90),
-                    descripcion: nombre.slice(0, 240),
+                    /* [IA-TEXTOS v9.8] nombre en espanol + descripcion ES (nada en ingles) */
+                    nombre: (flashNombreEs(nombre) || nombre).slice(0, 90),
+                    descripcion: flashDescripcionEs(nombre, categoria),
                     categoria,
                     precioFinal: precio,
                     precioOriginal: Math.round(precio * 1.15 * 100) / 100,
@@ -7260,7 +7530,8 @@ async function flashTandaAE(est, hashes, nombres) {
                     sinCashback: true,
                     regalo: false,
                     pctBonuGift: 0,
-                    flashFuente: 'AliExpress'
+                    flashFuente: 'AliExpress',
+                    textoAuto: true   /* [IA-TEXTOS] la IA del agente lo reescribe mejor despues */
                 };
                 const docRef = await firestore.collection('productos').add(productoFinal);
                 await firestore.collection('productos_priv').doc(docRef.id).set({
@@ -7376,8 +7647,9 @@ async function flashTandaCJ(est, hashes, nombres) {
             const categoria = normalizarCategoriaOficial(kw.cat, nombre, desc);
             const productoFinal = {
                 sku,
-                nombre: nombre.slice(0, 90),
-                descripcion: desc,
+                /* [IA-TEXTOS v9.8] nombre en espanol + descripcion ES (nada en ingles) */
+                nombre: (flashNombreEs(nombre) || nombre).slice(0, 90),
+                descripcion: flashDescripcionEs(nombre, categoria),
                 categoria,
                 precioFinal: precio,
                 precioOriginal: Math.round(precio * 1.15 * 100) / 100,
@@ -7398,7 +7670,8 @@ async function flashTandaCJ(est, hashes, nombres) {
                 sinCashback: true,
                 regalo: false,
                 pctBonuGift: 0,
-                flashFuente: 'CJ'
+                flashFuente: 'CJ',
+                textoAuto: true   /* [IA-TEXTOS] la IA del agente lo reescribe mejor despues */
             };
             const docRef = await firestore.collection('productos').add(productoFinal);
             await firestore.collection('productos_priv').doc(docRef.id).set({
@@ -7839,8 +8112,9 @@ async function flTandaCJ(est, hashes, nombres) {
             const tasaAhora = await cjTasaUsdMxn();
             const productoFinal = {
                 sku,
-                nombre: nombre.slice(0, 90),
-                descripcion: flashLimpiaHtml(p.productDescription).slice(0, 600) || nombre.slice(0, 240),
+                /* [IA-TEXTOS v9.8] nombre en espanol + descripcion ES de juguetes */
+                nombre: (flashNombreEs(nombre) || nombre).slice(0, 90),
+                descripcion: flashDescripcionEs(nombre, 'Juguetes'),
                 categoria: 'Juguetes',
                 precioFinal: precio,
                 precioOriginal: redondeo99(precio * 1.13),
@@ -7862,7 +8136,8 @@ async function flTandaCJ(est, hashes, nombres) {
                 cashbackPromo: 5,
                 regalo: true,
                 pctBonuGift: 20,
-                foreverFuente: 'CJ'
+                foreverFuente: 'CJ',
+                textoAuto: true   /* [IA-TEXTOS] la IA del agente lo reescribe mejor despues */
             };
             const docRef = await firestore.collection('productos').add(productoFinal);
             await firestore.collection('productos_priv').doc(docRef.id).set({
@@ -8122,6 +8397,89 @@ app.post('/admin-productos-fix', async (req, res) => {
                 resultados.push({ id, ok: true, campos: Object.keys(patch) });
             } catch (e) {
                 resultados.push({ id, ok: false, error: String(e.message || e).slice(0, 120) });
+            }
+        }
+        invalidarCacheProductos();
+        const okN = resultados.filter(r => r.ok).length;
+        res.json({ success: okN === resultados.length, actualizados: okN, fallidos: resultados.length - okN, resultados });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
+
+/* ===== [IA-TEXTOS v9.8] Puente para el agente de textos (nombre ES + descripcion IA).
+   GET  /admin-textos-ia/pendientes  -> lista productos con texto roto o por pulir.
+   POST /admin-textos-ia             -> aplica {id, nombre, descripcion} en lote.
+   Autenticacion: x-clave (misma del agente) o sesion admin. NO toca nada privado. */
+const TEXTOS_EN_PALABRAS = { the: 1, for: 1, with: 1, and: 1, of: 1, to: 1, new: 1, hot: 1,
+    usb: 1, mini: 1, portable: 1, wireless: 1, set: 1, pack: 1, case: 1, cover: 1, smart: 1,
+    light: 1, lights: 1, kit: 1, women: 1, men: 1, kids: 1, pet: 1, phone: 1, watch: 1,
+    bag: 1, shoes: 1, dress: 1, shirt: 1, hair: 1, face: 1, tool: 1, tools: 1, home: 1,
+    kitchen: 1, toy: 1, toys: 1, lamp: 1, holder: 1, stand: 1, storage: 1, solar: 1,
+    outdoor: 1, rechargeable: 1, digital: 1, bike: 1, makeup: 1, inch: 1, pcs: 1, colors: 1,
+    size: 1, style: 1, gift: 1, waterproof: 1, stainless: 1, steel: 1, silicone: 1,
+    electric: 1, automatic: 1, folding: 1, travel: 1, car: 1, baby: 1, bath: 1, dog: 1, cat: 1 };
+
+function textoEsRoto(txt) {
+    const t = String(txt || '');
+    const limpio = t.toLowerCase().replace(/[^a-záéíóúñü ]/g, ' ');
+    const palabras = limpio.split(/\s+/).filter(w => w.length > 2);
+    if (!palabras.length) return true;
+    const en = palabras.filter(w => TEXTOS_EN_PALABRAS[w]).length;
+    const acentos = (limpio.match(/[áéíóúñü]/g) || []).length;
+    return en >= 2 && acentos < 2 && (en / palabras.length) > 0.2;
+}
+
+app.get('/admin-textos-ia/pendientes', async (req, res) => {
+    if (!flashClaveOk(req) && !(await esAdminReq(req))) return res.status(403).json({ success: false, error: 'No autorizado' });
+    try {
+        if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
+        const max = Math.min(parseInt(req.query.max, 10) || 400, 1000);
+        const snap = await firestore.collection('productos').get();
+        const pend = [];
+        const BOILER = 'producto importado por bonu';
+        snap.forEach(doc => {
+            const d = doc.data() || {};
+            const nombre = String(d.nombre || '');
+            const desc = String(d.descripcion || '').trim();
+            let motivo = '';
+            if (!desc || desc.length < 40 || desc.toLowerCase().includes(BOILER)) motivo = 'desc-vacia';
+            else if (textoEsRoto(desc)) motivo = 'desc-ingles';
+            if (!motivo && textoEsRoto(nombre)) motivo = 'nombre-ingles';
+            if (!motivo && d.textoAuto === true) motivo = 'texto-auto';
+            if (motivo) pend.push({ id: doc.id, nombre: nombre.slice(0, 90), categoria: String(d.categoria || ''),
+                precio: Number(d.precioFinal) || 0, tipo: String(d.tipo || ''), motivo });
+        });
+        /* primero lo feo (vacio/ingles), luego lo que solo hay que pulir */
+        const rango = { 'desc-vacia': 0, 'desc-ingles': 1, 'nombre-ingles': 2, 'texto-auto': 3 };
+        pend.sort((a, b) => (rango[a.motivo] || 9) - (rango[b.motivo] || 9));
+        res.json({ success: true, total: pend.length, pendientes: pend.slice(0, max) });
+    } catch (e) {
+        const nota = String(e.message || e);
+        res.status(500).json({ success: false, error: /Quota|RESOURCE_EXHAUSTED/i.test(nota) ? 'CUOTA_FIREBASE: ' + nota.slice(0, 80) : nota.slice(0, 140) });
+    }
+});
+
+app.post('/admin-textos-ia', async (req, res) => {
+    if (!flashClaveOk(req) && !(await esAdminReq(req))) return res.status(403).json({ success: false, error: 'No autorizado' });
+    try {
+        if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
+        const items = Array.isArray((req.body || {}).items) ? (req.body || {}).items : [];
+        if (!items.length || items.length > 250) return res.status(400).json({ success: false, error: 'items debe tener 1..250' });
+        const resultados = [];
+        for (const it of items) {
+            const id = String(it.id || '').trim();
+            const nombre = String(it.nombre || '').trim().slice(0, 90);
+            const desc = String(it.descripcion || '').trim().slice(0, 900);
+            if (!id || (!nombre && !desc)) { resultados.push({ id, ok: false, error: 'sin datos utiles' }); continue; }
+            try {
+                const patch = { textoAuto: false, fechaTextos: new Date().toISOString() };
+                if (nombre) patch.nombre = nombre;
+                if (desc) patch.descripcion = desc;
+                await firestore.collection('productos').doc(id).update(patch);
+                resultados.push({ id, ok: true });
+            } catch (e) {
+                resultados.push({ id, ok: false, error: String(e.message || e).slice(0, 100) });
             }
         }
         invalidarCacheProductos();
