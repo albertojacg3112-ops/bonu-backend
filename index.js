@@ -2986,7 +2986,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v9.4-FOREVERLAND-250 2026-12-14',
+    version: 'v9.5-SOLO-JUGUETES 2026-12-14',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -7091,7 +7091,20 @@ const FLASH_KW = [
     { kwAE: 'stationery set',   kwCJ: 'stationery',       cat: 'Papelería y oficina',     et: 'papeleria' },
     { kwAE: 'storage organizer',kwCJ: 'storage box',      cat: 'Hogar y jardín',          et: 'hogar' },
     { kwAE: 'resistance band',  kwCJ: 'resistance band',  cat: 'Equipo de gym',           et: 'gym' },
-    { kwAE: 'wrist watch',      kwCJ: 'wrist watch',      cat: 'Joyería y relojes',       et: 'relojes' }
+    { kwAE: 'wrist watch',      kwCJ: 'wrist watch',      cat: 'Joyería y relojes',       et: 'relojes' },
+    /* [V9.5] la lista COMPLETA que pidió Alberto 2026-12-14: celulares,
+       smart watch, gadget de baño, ropa interior de hombre y de mujer,
+       abrigos, estantes, juego de cuchillos, juego de cucharas, audífonos */
+    { kwAE: 'phone accessories',kwCJ: 'phone accessories',cat: 'Celulares y Accesorios',  et: 'celulares' },
+    { kwAE: 'smart watch',      kwCJ: 'smart watch',      cat: 'Joyería y relojes',       et: 'smart watch' },
+    { kwAE: 'headphones',       kwCJ: 'headphones',       cat: 'Gadgets y bocinas',       et: 'audifonos' },
+    { kwAE: 'bathroom gadget',  kwCJ: 'bathroom accessories', cat: 'Hogar y jardín',      et: 'gadget de bano' },
+    { kwAE: 'men underwear',    kwCJ: 'men underwear',    cat: 'Ropa de hombre',          et: 'ropa interior hombre' },
+    { kwAE: 'women underwear',  kwCJ: 'women underwear',  cat: 'Ropa de mujer',           et: 'ropa interior mujer' },
+    { kwAE: 'winter coat',      kwCJ: 'jacket',           cat: 'Ropa de hombre',          et: 'abrigos' },
+    { kwAE: 'shelf rack',       kwCJ: 'shelf rack',       cat: 'Hogar y jardín',          et: 'estantes' },
+    { kwAE: 'knife set',        kwCJ: 'knife set',        cat: 'Gadgets de cocina',       et: 'juego de cuchillos' },
+    { kwAE: 'spoon set',        kwCJ: 'cutlery set',      cat: 'Gadgets de cocina',       et: 'juego de cucharas' }
 ];
 
 function flashLimpiaNombre(n) {
@@ -7266,7 +7279,15 @@ async function flashTandaAE(est, hashes, nombres) {
         } else {
             nota = r.error ? String(r.error).slice(0, 90) : 'sin resultados';
         }
-    } catch (eAE) { nota = String(eAE.message || eAE).slice(0, 90); }
+    } catch (eAE) {
+        nota = String(eAE.message || eAE).slice(0, 90);
+        if (/RESOURCE_EXHAUSTED|Quota|exhausted/i.test(nota)) nota = 'CUOTA_FIREBASE:' + nota;
+    }
+    /* [V9.5] cuota agotada NO es palabra seca: no avanza ni marca parado */
+    if (/^CUOTA_FIREBASE/.test(nota)) {
+        est.secosAE = 0;
+        return { publicados, kw: kw.et, nota };
+    }
     est.iAE++;
     if (est.iAE % FLASH_KW.length === 0) est.vueltasAE++;
     if (!publicados) est.secosAE++; else est.secosAE = 0;
@@ -7296,6 +7317,9 @@ async function flashTandaCJ(est, hashes, nombres) {
         const r = await fetch(`${CJ_API_URL}/product/list?productNameEn=${encodeURIComponent(kw.kwCJ)}&minPrice=${FLASH_COSTO_USD_MIN}&maxPrice=${FLASH_COSTO_USD_MAX}&pageNum=${pageNum}&pageSize=40`, {
             headers: { 'CJ-Access-Token': token }
         });
+        /* [V9.5] CJ caido (502/5xx) NO cuenta como palabra seca: se reintenta
+           la misma palabra en la siguiente tanda, sin avanzar el indice */
+        if (!r.ok) return { publicados: 0, kw: kw.et, nota: 'CJ_FALLA:HTTP ' + r.status };
         const d = await r.json();
         const lista = (d && d.code === 200 && d.data && Array.isArray(d.data.list)) ? d.data.list : [];
         if (!lista.length) nota = 'sin resultados';
@@ -7392,7 +7416,16 @@ async function flashTandaCJ(est, hashes, nombres) {
             nombres.add(nl);
             publicados++;
         }
-    } catch (eCJ) { nota = String(eCJ.message || eCJ).slice(0, 90); }
+    } catch (eCJ) {
+        nota = String(eCJ.message || eCJ).slice(0, 90);
+        if (/RESOURCE_EXHAUSTED|Quota|exhausted/i.test(nota)) nota = 'CUOTA_FIREBASE:' + nota;
+    }
+    /* [V9.5] cuota agotada NO es que la palabra esté seca: no avanza ni marca
+       parado. Cuando la cuota de Firebase regresa, sigue donde se quedó. */
+    if (/^CUOTA_FIREBASE/.test(nota)) {
+        est.secosCJ = 0;
+        return { publicados, kw: kw.et, nota };
+    }
     est.iCJ++;
     if (est.iCJ % FLASH_KW.length === 0) est.vueltasCJ++;
     if (!publicados) est.secosCJ++; else est.secosCJ = 0;
@@ -7529,7 +7562,7 @@ app.get('/admin-flash-estado', async (req, res) => {
             estado: { AE: est.AE, CJ: est.CJ, listo: est.listo, paradoAE: est.paradoAE, paradoCJ: est.paradoCJ, vueltasAE: est.vueltasAE, vueltasCJ: est.vueltasCJ, ultimaTanda: est.ultimaTanda },
             real,
             borradosViejos: flashBorradosViejos,
-            version: 'FLASH-200 2026-12-11'
+            version: 'FLASH-200 v9.5 2026-12-14'
         });
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
@@ -7581,6 +7614,14 @@ async function flashArranque() {
             invalidarCacheProductos();
         }
         const est = await flashLeeEstado();
+        /* [V9.5] self-heal: si la cuota agotada los marcó parado, al desplegar
+           esta versión se les vuelve a dar oportunidad (con las palabras nuevas) */
+        if (est.paradoAE || est.paradoCJ) {
+            est.paradoAE = false; est.paradoCJ = false;
+            est.secosAE = 0; est.secosCJ = 0;
+            await flashGuardaEstado(est);
+            console.log('[FLASH-200] arranque v9.5: parado reseteado');
+        }
         if (!est.listo) {
             console.log('[FLASH-200] arranque: AE ' + est.AE + '/100, CJ ' + est.CJ + '/100 -> primera tanda');
             await flashTanda();
@@ -7630,6 +7671,38 @@ const FL_VUELTAS_MAX = 8;         /* [V9.4] vueltas máximas sobre las palabras 
 const FL_PAUSA_ENTRE_PINGS = 5 * 60 * 1000; /* mínimo entre tandas automáticas (5 min) */
 let flEnMarcha = false;
 let flUltimoIntento = 0;
+
+/* [V9.5 SOLO-JUGUETES 2026-12-14] Regla del dueño: en ForeverLand SOLO hay
+   juguetes para niños y niñas — NADA más. Doble filtro sobre el nombre
+   (normalizado y sin acentos): lista NEGRA de palabras que delatan que NO es
+   juguete (limpieza, uñas, cocina real, adornos, mascotas, ropa, joyería,
+   llaveros, bolsas, estantes, cuchillos...) y lista BLANCA que exige una
+   palabra de juguete. Si el nombre no PRUEBA ser juguete de niños, no entra.
+   Así no vuelve a colarse ni una pasta de limpiar, un afilador de cocina,
+   un set de uñas, un adorno navideño, un llavero o un juguete para gatos. */
+const FL_NO_SUBSTR = ['decor','adorn','naviden','christma','xmas','ornament','statue','estatua','limpiez','clean','sharpe','afilad','cuchill','knife','knive','cuchar','spoon','fork','tenedor','cutlery','cubiert','keychain','key chain','llaver','catnip','maquillaj','makeup','cosmetic','perfum','fraganc','lipstick','labial','nail','postiz','shampoo','toothbrush','cepillo dental','jabon','soap','candle','vela','lamp','lampar','bols','bag','handbag','backpack','mochila','estant','shelf','shelv','organizad','organizer','storage','contened','hanger','percha','cortin','curtain','almohad','pillow','cojin','cushion','jarron','vase','herram','tool','screwdriver','destornill','taladr','drill','cargador','charger','usb','bater','batter','lighter','encended','ashtray','cenic','paragua','umbrella','carter','wallet','earring','arete','necklace','bracelet','pulser','joyer','jewelry','anillo','hairbrush','hair brush','razor','afeitad','sandal','zapato','slipper','pantufl','underwear','boxer','sosten','panty','braga','camiset','shirt','tshirt','dress','vestid','sudader','hoodie','jacket','abrigo','coat','clothing','tablet','laptop','computad','airpod','earphone','audifon','headphon','bocina','speaker','adult','rug','alfombra','tumbler','smart watch','smartwatch','thermo','termo','botella','bottle','lonchera','lunchbox','poster','compras','shopping','hamster'];
+const FL_NO_PALABRA = ['cat','dog','pet','gato','gatito','perro','perrito','cachorro','kitten','puppy','bird','pajaro','hamster','mascota','ring','bank','alcancia','comb','peine','sex'];
+const FL_SI_PALABRA = ['toy','juguete','doll','muneca','muneco','peluche','plush','stuffed','puzzle','rompecabezas','bloque','bloques','block','blocks','building','brick','lego','fidget','squishy','squish','slime','antiestres','pop it','popit','spinner','action figure','figura','figure','figurine','dinosaur','dino','unicorn','unicornio','teddy','osito','kids','kid','nino','nina','ninos','ninas','children','child','baby','bebe','infant','toddler','educational','educativo','learning','montessori','stem','diecast','die cast','rc','radio control','remote control','coche','carrito','tren','train','marble run','canica','yoyo','yo yo','trompo','spinning top','kite','cometa','burbuja','bubble','plastilina','playdough','play doh','kinetic sand','arena magica','pistola de agua','water gun','water pistol','nerf','dart','bowling','chess','ajedrez','domino','board game','juego de mesa','cartas','card game','maze','laberinto','musical','piano','tambor','drum','xilofono','crayon','pintar','dibujo','drawing','sticker','pegatina','tatuaje','disfraz','costume','titere','puppet','marioneta','robot','walkie talkie','telescopio','telescope','pelota','ball','cocinita','play kitchen','magic cube','cubo magico','rubik','balloon','helicopter','truck','camion','excavator','excavadora','digger','bulldozer','vehicle','vehiculo','miniature','miniatura','pinata','rattle','sonaja','playhouse'];
+
+function flNormTexto(t) {
+    return String(t || '').toLowerCase()
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
+}
+
+/* true SOLO si el nombre prueba ser juguete de niño/niña */
+function flEsJugueteNinos(nombre) {
+    const t = flNormTexto(nombre);
+    if (!t) return false;
+    for (const s of FL_NO_SUBSTR) if (t.indexOf(s) >= 0) return false;
+    for (const p of FL_NO_PALABRA) {
+        if (new RegExp('(^| )' + p + '(s|es)?( |$)').test(t)) return false;
+    }
+    for (const b of FL_SI_PALABRA) {
+        if (new RegExp('(^| )' + b.split(' ').join(' +') + '(s|es)?( |$)').test(t)) return true;
+    }
+    return false;
+}
 
 /* Palabras de juguetes (inglés, como las entiende CJ). Elegidas DISTINTAS entre
    sí: la búsqueda de CJ con palabras parecidas regresa los mismos primeros
@@ -7712,6 +7785,8 @@ async function flTandaCJ(est, hashes, nombres) {
         let publicadosPagina = 0;
     try {
         const r = await fetch(`${CJ_API_URL}/product/list?productNameEn=${encodeURIComponent(kw)}&minPrice=${FL_COSTO_USD_MIN}&maxPrice=${FL_COSTO_USD_MAX}&pageNum=${pageNum}&pageSize=40`, { headers: { 'CJ-Access-Token': token } });
+        /* [V9.5] CJ caido (502/5xx) NO cuenta como pagina seca ni consume palabra */
+        if (!r.ok) { nota = 'CJ_FALLA:HTTP ' + r.status; break; }
         const d = await r.json();
         const lista = (d && d.code === 200 && d.data && Array.isArray(d.data.list)) ? d.data.list : [];
         if (!lista.length) nota = 'sin resultados';
@@ -7723,6 +7798,9 @@ async function flTandaCJ(est, hashes, nombres) {
             const skuL = String(p.productSku || p.sku || '').trim();
             if (!pidL && !skuL) continue;
             if (hashes.has(hashRefPid('CJ' + (pidL || skuL)))) continue;
+            /* [V9.5 SOLO-JUGUETES] el nombre no cuesta NI UNA llamada y decide
+               todo: si no es juguete de niños, ni se consulta variante ni envío */
+            if (!flEsJugueteNinos(String(p.productNameEn || p.productName || ''))) continue;
             let variantes = [], sku = skuL, precioUsd = 0, vidDef = '';
             if (pidL) {
                 try {
@@ -7754,6 +7832,8 @@ async function flTandaCJ(est, hashes, nombres) {
             if (!nombre) continue;
             const nl = flashLimpiaNombre(nombre);
             if (!nl || nombres.has(nl)) continue;
+            /* [V9.5 SOLO-JUGUETES] doble verificación antes de publicar */
+            if (!flEsJugueteNinos(nombre)) continue;
             const img = String(p.productImage || '');
             if (!/^https:/.test(img) || /placehold|picsum|noimage/i.test(img)) continue;
             const tasaAhora = await cjTasaUsdMxn();
@@ -7801,7 +7881,14 @@ async function flTandaCJ(est, hashes, nombres) {
             publicados++;
             publicadosPagina++;
         }
-    } catch (eCJ) { nota = String(eCJ.message || eCJ).slice(0, 90); }
+    } catch (eCJ) {
+        nota = String(eCJ.message || eCJ).slice(0, 90);
+        if (/RESOURCE_EXHAUSTED|Quota|exhausted/i.test(nota)) nota = 'CUOTA_FIREBASE:' + nota;
+    }
+    /* [V9.5] cuota de Firebase agotada NO es que CJ se haya secado: no cuenta
+       como seco, no avanza la palabra y no marca parado. El ping de vida ya
+       pausa 30 minutos; cuando la cuota regresa, sigue donde se quedó. */
+    if (/^CUOTA_FIREBASE/.test(nota)) break;
     paginas++;
     est.iCJ++;
     if (est.iCJ % FL_KW.length === 0) {
@@ -7897,6 +7984,8 @@ async function flLimpiezaViejos() {
     q.forEach(d => {
         const v = d.data() || {};
         if ((parseFloat(v.precioFinal) || 0) >= FL_PRECIO_MAX) borrar.push(d.id);
+        /* [V9.5 SOLO-JUGUETES] fuera también los que no son juguetes de niños */
+        else if (v.nombre && !flEsJugueteNinos(v.nombre)) borrar.push(d.id);
     });
     for (let i = 0; i < borrar.length; i += 400) {
         const batch = firestore.batch();
@@ -7916,6 +8005,13 @@ async function flArranque() {
             invalidarCacheProductos();
         }
         const est = await flLeeEstado();
+        /* [V9.5] self-heal: si una cuota agotada lo dejó marcado parado, al
+           desplegar esta versión se le vuelve a dar oportunidad */
+        if (est.paradoCJ) {
+            est.paradoCJ = false; est.secosCJ = 0;
+            await flGuardaEstado(est);
+            console.log('[FOREVERLAND] arranque v9.5: parado reseteado');
+        }
         if ((est.CJ || 0) < FL_OBJETIVO) {
             console.log('[FOREVERLAND] arranque: Juguetes ' + est.CJ + '/' + FL_OBJETIVO + ' -> primera tanda');
             await flTanda();
@@ -7943,7 +8039,7 @@ app.get('/admin-foreverland-estado', async (req, res) => {
             objetivo: FL_OBJETIVO,
             estado: { CJ: est.CJ, listo: est.listo, paradoCJ: est.paradoCJ, vueltasCJ: est.vueltasCJ, ultimaTanda: est.ultimaTanda },
             real,
-            version: 'FOREVERLAND v9.4 2026-12-14'
+            version: 'FOREVERLAND v9.5 2026-12-14'
         });
     } catch (e) {
         res.status(500).json({ success: false, error: e.message });
