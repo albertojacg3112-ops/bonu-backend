@@ -2986,7 +2986,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v9.6-FLASH-VISIBLE 2026-12-14',
+    version: 'v9.5-SOLO-JUGUETES 2026-12-14',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -3323,23 +3323,6 @@ async function cjAutoPedido(orderId) {
     const faltantes = [];
     for (const it of items) {
         try {
-            /* [SEED-FLASH v9.6] los productos semilla Flash viven SOLO en el HTML
-               (para que el slider se vea aunque Firestore esté sin cuota) y traen
-               la variante CJ DENTRO del id: seedflash-<vid>. Así el pedido
-               automático los manda a CJ igual que cualquier otro producto. */
-            if (String(it.id || '').startsWith('seedflash-')) {
-                const vidSeed = String(it.id).slice('seedflash-'.length);
-                if (/^\d{6,}$/.test(vidSeed)) {
-                    lineas.push({
-                        vid: vidSeed,
-                        quantity: Math.min(30, parseInt(it.cantidad, 10) || 1),
-                        storeProductName: String(it.nombre || '').slice(0, 200)
-                    });
-                    continue;
-                }
-                faltantes.push(String(it.nombre || it.id).slice(0, 60));
-                continue;
-            }
             const priv = await leePriv(it.id);
             const vid = priv.cjVidDefault || '';
             if (vid) {
