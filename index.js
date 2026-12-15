@@ -2986,7 +2986,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v9.8-TEXTOS-IA 2026-12-14',
+    version: 'v9.9-CATEGORIAS 2026-12-15',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -8706,6 +8706,246 @@ process.on('unhandledRejection', (reason) => {
     console.error('[AUTOREPARADOR] unhandledRejection capturado - el servidor SIGUE VIVO:', reason && reason.stack ? reason.stack : reason);
 });
 /* ========== [AUTOREPARADOR BONU 2026-11-13] fin ========== */
+
+/* ========== [V9.9 LLENADOR DE CATEGORIAS 2026-12-15] inicio ========== */
+/* Pedido directo de Alberto (2026-12-15): TODAS las categorias de la tienda
+   con menos de 100 productos deben llegar a 250-300 productos cada una.
+   Motor: busqueda CJ + variantes + envio REAL a Mexico + LA FORMULA DEL DUEÑO
+   (costo*2/0.95 + envio, redondeo .99 — la misma de ForeverLand) + nombre en
+   espanol + descripcion ES (herencia v9.8) + dedupe contra TODO lo publicado.
+   tipo: 'Categoria' -> el producto se ve en SU pagina de categoria, en la
+   busqueda y en el catalogo, sin meterse en las secciones curadas. */
+
+const CAT_META = 300;              /* meta de productos por categoria */
+const CAT_TAM_MAX = 30;            /* maximo publicado por llamada (protege cuota y CJ) */
+const CAT_PAGINAS_MAX = 6;         /* paginas CJ por llamada */
+const CAT_COSTO_MIN_USD = 0.30;    /* piso anti-chatarra (el mismo de siempre) */
+const CAT_COSTO_MAX_DEF = 25;      /* banda default de costo USD */
+const CAT_PRECIO_MAX_DEF = 999;    /* techo default MXN */
+
+/* bandas especiales para categorias caras (el resto usa la default) */
+const CAT_BANDAS = {
+    'Tablets y laptops': { costoMax: 120, precioMax: 9000 },
+    'Consolas y videojuegos': { costoMax: 80, precioMax: 5500 },
+    'Electrodomésticos': { costoMax: 60, precioMax: 3500 },
+    'Muebles de casa': { costoMax: 80, precioMax: 4500 },
+    'Equipo de gym': { costoMax: 60, precioMax: 3500 },
+    'Accesorios para auto': { costoMax: 40, precioMax: 2200 },
+    'Celulares y Accesorios': { costoMax: 45, precioMax: 2600 },
+    'Herramientas': { costoMax: 40, precioMax: 2200 }
+};
+
+/* palabras EN de CJ por cada categoria de la tienda (40) */
+const CAT_KW = {
+    'Gadgets y bocinas': ['bluetooth speaker', 'mini projector', 'led strip light', 'wireless charger', 'smart ring gadget', 'portable fan'],
+    'Ropa de mujer': ['women dress', 'women blouse', 'women pants', 'women skirt', 'women cardigan', 'women jumpsuit'],
+    'Calzado de mujer': ['women sneakers', 'women sandals', 'women heels', 'women boots', 'women flats shoes'],
+    'Ropa de hombre': ['men t-shirt', 'men polo shirt', 'men pants', 'men hoodie', 'men jacket', 'men casual shirt'],
+    'Joyería y relojes': ['women watch', 'men quartz watch', 'pendant necklace', 'earrings jewelry', 'bracelet jewelry', 'ring jewelry'],
+    'Belleza y maquillajes': ['lipstick makeup', 'eyeshadow palette', 'face mask skincare', 'makeup brush set', 'nail polish', 'makeup sponge'],
+    'Accesorios para mascotas': ['pet toy', 'dog collar', 'cat bed', 'pet feeding bowl', 'dog leash', 'pet grooming brush'],
+    'Calzado de hombre': ['men sneakers', 'men loafers', 'men boots', 'men sandals', 'men running shoes'],
+    'Suplementos': ['protein shaker bottle', 'pill organizer', 'gym supplement bottle', 'vitamin case', 'fitness shaker'],
+    'Electrodomésticos': ['air fryer', 'electric kettle', 'humidifier home', 'vacuum cleaner', 'coffee maker', 'blender kitchen'],
+    'Tecnología': ['wireless earbuds', 'smart watch', 'power bank', 'bluetooth headphones', 'usb hub', 'phone gadgets'],
+    'Salud': ['massage gun', 'neck massager', 'posture corrector', 'heating pad', 'blood pressure monitor'],
+    'Consolas y videojuegos': ['game controller', 'gaming headset', 'switch accessories', 'gaming mouse', 'controller stand'],
+    'Hogar y jardín': ['home organizer', 'garden tool set', 'plant pot', 'wall decor home', 'storage box home', 'watering can garden'],
+    'Celulares y Accesorios': ['phone case', 'phone holder', 'screen protector', 'phone charger cable', 'phone stand', 'phone ring holder'],
+    'Gadgets de cocina': ['vegetable chopper', 'silicone spatula set', 'kitchen scale', 'spice grinder', 'knife sharpener', 'kitchen gadget'],
+    'Luces y lámparas': ['led desk lamp', 'night light', 'string lights', 'solar lamp garden', 'rgb light', 'wall lamp'],
+    'Bolsas': ['women handbag', 'crossbody bag', 'backpack travel', 'tote bag', 'messenger bag', 'coin purse'],
+    'Ropa de gym': ['gym leggings', 'sports bra', 'workout tank top', 'gym shorts men', 'tracksuit set'],
+    'Tablets y laptops': ['tablet android', 'laptop stand', 'tablet case', 'laptop bag', 'stylus pen', 'mini pc'],
+    'Peluches': ['plush toy', 'stuffed animal', 'plush pillow', 'teddy bear plush', 'plush doll cute'],
+    'Papelería y oficina': ['notebook pen set', 'desk organizer', 'gel pens set', 'planner notebook', 'office desk supplies'],
+    'Accesorios para auto': ['car phone holder', 'car charger', 'car seat organizer', 'car led light', 'dash cam', 'car steering wheel cover'],
+    'Lentes y gorras': ['sunglasses men', 'sunglasses women', 'baseball cap', 'beanie hat', 'bucket hat', 'sports sunglasses'],
+    'Fajas': ['waist trainer', 'body shaper', 'slimming belt', 'shapewear bodysuit'],
+    'Accesorios para hombre': ['men wallet', 'men belt leather', 'men bracelet', 'tie clip set', 'men ring steel'],
+    'Cremas faciales': ['face cream', 'facial serum', 'eye cream', 'moisturizer face', 'sleep mask skincare'],
+    'General': ['hot gadgets', 'trending product', 'best seller home', 'novelty item', 'useful gadget'],
+    'Equipo de gym': ['dumbbell set', 'resistance bands', 'yoga mat', 'ab roller', 'kettlebell', 'jump rope fitness'],
+    'Ropa de niños': ['kids clothes', 'baby romper', 'kids t-shirt', 'children dress', 'kids pajamas'],
+    'Herramientas': ['tool set', 'screwdriver kit', 'wrench set', 'drill bits set', 'measuring tape', 'multimeter digital'],
+    'Blancos y almohadas': ['pillow case', 'bed sheet set', 'throw pillow', 'soft blanket', 'memory foam pillow'],
+    'Perfumes': ['perfume for women', 'perfume for men', 'fragrance oil', 'perfume atomizer', 'roll on perfume'],
+    'Lociones': ['body lotion', 'hand cream', 'body oil skincare', 'shea lotion'],
+    'Cremas corporales': ['body cream', 'body butter', 'body scrub exfoliating', 'skin care set'],
+    'Accesorios de mujer': ['women scarf', 'hair accessories clip', 'women belt', 'jewelry set women', 'hair scrunchies'],
+    'Lentes': ['sunglasses', 'blue light glasses', 'reading glasses', 'eyeglasses frame'],
+    'Muebles de casa': ['shoe rack', 'storage shelf', 'bookshelf home', 'folding table', 'computer desk home', 'chair cushion'],
+    'Libros y cursos': ['journal notebook', 'sticker book', 'coloring book', 'comic book english'],
+    'Juguetes': ['educational toy', 'toy car kids', 'building blocks', 'puzzle toy', 'fidget toy', 'plush toy kids']
+};
+
+function catBandas(categoria) {
+    return CAT_BANDAS[categoria] || { costoMax: CAT_COSTO_MAX_DEF, precioMax: CAT_PRECIO_MAX_DEF };
+}
+
+/* conteo real de productos por categoria (lectura ligera: solo el campo categoria) */
+async function catConteoReal() {
+    const conteos = {};
+    let last = null;
+    for (let i = 0; i < 80; i++) {
+        let q = firestore.collection('productos').select('categoria').limit(300);
+        if (last) q = q.startAfter(last);
+        const s = await q.get();
+        if (s.empty) break;
+        s.forEach(d => {
+            const c = String((d.data() || {}).categoria || '').trim();
+            if (c) conteos[c] = (conteos[c] || 0) + 1;
+        });
+        last = s.docs[s.docs.length - 1];
+        if (s.size < 300) break;
+    }
+    return conteos;
+}
+
+/* UNA tanda de llenado para UNA categoria: publica hasta CAT_TAM_MAX productos
+   nuevos que cumplen la formula del dueño y la banda de la categoria. */
+async function catTanda(categoria, meta, tam) {
+    if (!firestore) return { ok: false, nota: 'Firestore no disponible' };
+    categoria = String(categoria || '').trim();
+    if (!categoria) return { ok: false, nota: 'falta categoria' };
+    meta = Math.max(1, parseInt(meta) || CAT_META);
+    tam = Math.min(CAT_TAM_MAX, Math.max(1, parseInt(tam) || 20));
+    const bandas = catBandas(categoria);
+    const kwList = CAT_KW[categoria] || CAT_KW['General'];
+    const actuales0 = (await catConteoReal())[categoria] || 0;
+    const falta0 = meta - actuales0;
+    if (falta0 <= 0) return { ok: true, completo: true, categoria, actuales: actuales0, meta, publicados: 0, nota: 'meta alcanzada' };
+
+    const hashes = new Set(); const nombres = new Set();
+    await flashUsadosDeLaTienda(hashes, nombres);
+
+    let token = '';
+    try { token = await getCJToken(); } catch (eT) { token = ''; }
+    if (!token) return { ok: false, categoria, actuales: actuales0, nota: 'sin token CJ' };
+
+    let publicados = 0, nota = '', paginas = 0, mostrados = [];
+    const objetivo = Math.min(tam, falta0);
+    for (let v = 0; v < kwList.length * 2 && paginas < CAT_PAGINAS_MAX && publicados < objetivo; v++) {
+        const kw = kwList[(new Date().getDate() + v) % kwList.length];
+        const pageNum = 1 + (v % 5);
+        paginas++;
+        try {
+            const r = await fetch(`${CJ_API_URL}/product/list?productNameEn=${encodeURIComponent(kw)}&minPrice=${CAT_COSTO_MIN_USD}&maxPrice=${bandas.costoMax}&pageNum=${pageNum}&pageSize=40`, { headers: { 'CJ-Access-Token': token } });
+            /* CJ caido NO consume la palabra: la proxima llamada reintenta */
+            if (!r.ok) { nota = 'CJ_FALLA:HTTP ' + r.status; break; }
+            const d = await r.json();
+            const lista = (d && d.code === 200 && d.data && Array.isArray(d.data.list)) ? d.data.list : [];
+            if (!lista.length && !nota) nota = 'sin resultados para ' + kw;
+            for (const p of lista) {
+                if (publicados >= objetivo) break;
+                const pidL = String(p.pid || '').trim();
+                const skuL = String(p.productSku || p.sku || '').trim();
+                if (!pidL && !skuL) continue;
+                if (hashes.has(hashRefPid('CJ' + (pidL || skuL)))) continue;
+                let variantes = [], sku = skuL, precioUsd = parseFloat(p.sellPrice) || 0, vidDef = '';
+                if (pidL) {
+                    try {
+                        const qRes = await fetch(`${CJ_API_URL}/product/query?pid=${encodeURIComponent(pidL)}`, { headers: { 'CJ-Access-Token': token } });
+                        const qData = await qRes.json();
+                        const vs = ((qData.data || {}).variants || []);
+                        variantes = vs.slice(0, 40).filter(x => x.vid).map(x => ({
+                            vid: x.vid, sku: x.variantSku || '', key: x.variantKey || '',
+                            precio: parseFloat(x.variantSellPrice) || 0
+                        }));
+                        const ele = (sku && variantes.find(c => c.sku === sku)) || variantes[0];
+                        if (!ele || !(ele.precio > 0)) continue;
+                        vidDef = ele.vid;
+                        precioUsd = ele.precio;   /* el costo de la variante que de verdad se pide */
+                        if (!sku) sku = ele.sku || String(ele.vid);
+                    } catch (eV) { continue; }
+                }
+                if (!sku) continue;
+                if (hashes.has('SKU:' + sku)) continue;
+                if (await skuYaExiste(sku)) { hashes.add('SKU:' + sku); continue; }
+                if (!(precioUsd >= CAT_COSTO_MIN_USD && precioUsd <= bandas.costoMax)) continue;
+                const nombre = String(p.productNameEn || p.productName || '').trim();
+                if (!nombre) continue;
+                const nl = flashLimpiaNombre(nombre);
+                if (!nl || nombres.has(nl)) continue;
+                const img = String(p.productImage || '');
+                if (!/^https:/.test(img) || /placehold|picsum|noimage/i.test(img)) continue;
+                /* envio REAL a Mexico (el costo del envio va DENTRO de la formula) */
+                const fr = await flEnvioUsd(vidDef);
+                if (!fr) continue;
+                const precio = await flPrecioMxn(precioUsd, fr.usd);
+                if (!(precio > 0 && precio <= bandas.precioMax)) continue;
+                const desc = flashLimpiaHtml(p.productDescription).slice(0, 600) || nombre.slice(0, 240);
+                const productoFinal = {
+                    sku,
+                    /* [IA-TEXTOS v9.8] nombre en espanol + descripcion ES, nada en ingles */
+                    nombre: (flashNombreEs(nombre) || nombre).slice(0, 90),
+                    descripcion: flashDescripcionEs(nombre, categoria),
+                    categoria,
+                    precioFinal: precio,
+                    precioOriginal: Math.round(precio * 1.15 * 100) / 100,
+                    descuento: 13,
+                    stock: parseInt(p.inventory, 10) > 0 ? parseInt(p.inventory, 10) : 100,
+                    tipo: 'Categoria',
+                    rating: 0,
+                    imagenes: [img],
+                    proveedor: 'Bonü',
+                    refHash: hashRefPid('CJ' + (p.pid || sku)),
+                    costoEnvio: 0,
+                    envioGratis: true,
+                    tasaIVA: 16,
+                    fechaAgregado: new Date().toISOString(),
+                    cashbackPromo: 5,
+                    regalo: true,
+                    pctBonuGift: 20,
+                    catFuente: 'CJ',
+                    textoAuto: true    /* la IA del reparador los reescribe mejor despues */
+                };
+                const docRef = await firestore.collection('productos').add(productoFinal);
+                await firestore.collection('productos_priv').doc(docRef.id).set({
+                    cjPid: String(p.pid || ''), cjVidDefault: vidDef, cjVariantes: variantes,
+                    cjMapeo: vidDef ? 'auto' : 'sin-sku', cjSku: sku, skuPub: sku,
+                    nombrePriv: nombre.slice(0, 90), fechaPriv: new Date().toISOString()
+                }, { merge: true });
+                hashes.add(hashRefPid('CJ' + (p.pid || sku)));
+                hashes.add('SKU:' + sku);
+                nombres.add(nl);
+                publicados++;
+                if (mostrados.length < 6) mostrados.push(productoFinal.nombre);
+            }
+        } catch (eP) {
+            nota = String(eP.message || eP).slice(0, 90);
+            if (/RESOURCE_EXHAUSTED|Quota|exhausted/i.test(nota)) nota = 'CUOTA_FIREBASE:' + nota;
+            break;
+        }
+    }
+    const nuevoTotal = actuales0 + publicados;
+    return { ok: true, categoria, publicados, actuales: actuales0, nuevoTotal, meta, falta: Math.max(0, meta - nuevoTotal), kwPaginas: paginas, nota, muestra: mostrados };
+}
+
+app.get('/admin-categoria-estado', async (req, res) => {
+    if (!flashClaveOk(req) && !(await esAdminReq(req))) return res.status(403).json({ success: false, error: 'No autorizado' });
+    try {
+        if (!firestore) return res.status(500).json({ success: false, error: 'Firestore no disponible' });
+        const conteos = await catConteoReal();
+        const lista = Object.keys(CAT_KW).map(cat => {
+            const actuales = conteos[cat] || 0;
+            const b = catBandas(cat);
+            return { categoria: cat, actuales, meta: CAT_META, falta: Math.max(0, CAT_META - actuales), precioMax: b.precioMax };
+        }).sort((a, b) => a.actuales - b.actuales);
+        const extra = Object.keys(conteos).filter(c => !CAT_KW[c]).map(c => ({ categoria: c, actuales: conteos[c], meta: CAT_META, falta: Math.max(0, CAT_META - conteos[c]), precioMax: null }));
+        res.json({ success: true, meta: CAT_META, version: 'CATEGORIAS v9.9 2026-12-15', categorias: lista, extra });
+    } catch (e) { res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/admin-categoria-tanda', async (req, res) => {
+    if (!flashClaveOk(req) && !(await esAdminReq(req))) return res.status(403).json({ success: false, error: 'No autorizado' });
+    try {
+        const r = await catTanda((req.body || {}).categoria, (req.body || {}).meta, (req.body || {}).tamano);
+        invalidarCacheProductos();
+        res.json(Object.assign({ success: !!r.ok }, r));
+    } catch (e) { res.status(500).json({ success: false, error: e.message }); }
+});
+/* ========== [V9.9 LLENADOR DE CATEGORIAS] fin ========== */
 
 module.exports = { app, io, emitNewOrder, emitPaymentFailed, emitLowStock, emitNewVendor };/* ========== [AGENTE WHATSAPP BONU 2026-11-30] inicio ========== */
 /* El agente de ventas atiende tu WhatsApp (el que escanees en /agente-qr),
