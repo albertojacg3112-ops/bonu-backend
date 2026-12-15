@@ -809,7 +809,12 @@ async function skuYaExiste(sku) {
     try {
         const q = await firestore.collection('productos').where('sku', '==', String(sku)).limit(1).get();
         return !q.empty;
-    } catch (eS) { return false; }
+    } catch (eS) {
+        /* [V9.9.2] si no puedo verificar por cuota agotada, trato el SKU como
+           existente: mejor saltar un producto que publicar duplicado */
+        if (/RESOURCE_EXHAUSTED|Quota/i.test(String((eS && eS.code) || eS))) return true;
+        return false;
+    }
 }
 
 const generarId = () => `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
@@ -2041,7 +2046,7 @@ app.get('/admin-cj-pendientes', verificarAdminOClave, async (req, res) => {
 
 app.get('/', (req, res) => res.json({ 
     success: true, 
-    message: 'Bonü Backend v9.9.1 - Producción Completa (llenador de categorías)', 
+    message: 'Bonü Backend v9.9.2 - Producción Completa (llenador con presupuesto de lecturas)', 
     env: NODE_ENV,
     timestamp: new Date().toISOString()
 }));
@@ -2986,7 +2991,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v9.9.1-CATEGORIAS 2026-12-15',
+    version: 'v9.9.2-CATEGORIAS 2026-12-15',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -8602,7 +8607,7 @@ app.post('/admin-ae-score', async (req, res) => {
 /* ========== ARRANQUE ========== */
 server.listen(PORT, '0.0.0.0', () => {
     console.log('==================================================');
-    console.log('✅ Bonü Backend v9.9.1 - PRODUCCIÓN COMPLETA (llenador de categorías activo)');
+    console.log('✅ Bonü Backend v9.9.2 - PRODUCCIÓN COMPLETA (llenador con presupuesto de lecturas)');
     console.log(`📡 Puerto: ${PORT}`);
     console.log(`🌍 Entorno: ${NODE_ENV}`);
     console.log(`🔥 Firestore: ${firestore ? '✅ CONECTADO' : '❌ NO DISPONIBLE'}`);
@@ -8779,23 +8784,64 @@ function catBandas(categoria) {
     return CAT_BANDAS[categoria] || { costoMax: CAT_COSTO_MAX_DEF, precioMax: CAT_PRECIO_MAX_DEF };
 }
 
-/* conteo real de productos por categoria (lectura ligera: solo el campo categoria) */
-async function catConteoReal() {
+/* conteo real + anti-duplicado con PRESUPUESTO DE LECTURAS [V9.9.2 2026-12-15].
+   Firebase gratis da ~50,000 lecturas al dia. La v9.9.1 escaneaba TODO el
+   catalogo en CADA tanda y lo quemaba (por eso la cuota se agoto). Ahora:
+   UN escaneo combinado cada 12 horas alimenta conteos + anti-duplicado,
+   y entre escaneos todo vive en memoria (+ cada producto publicado se
+   agrega al set en el momento, cero lecturas extra). */
+const CAT_CACHE = {
+    TTL: 12 * 60 * 60 * 1000,          /* escaneo completo cada 12 horas */
+    conteos: null,
+    escaneoTs: 0,
+    escaneando: false,
+    hashes: new Set(),
+    nombres: new Set()
+};
+
+async function catEscaneoCompleto() {
     const conteos = {};
-    let last = null;
-    for (let i = 0; i < 80; i++) {
-        let q = firestore.collection('productos').select('categoria').limit(300);
+    let last = null, leidos = 0;
+    for (let i = 0; i < 150; i++) {
+        let q = firestore.collection('productos').select('categoria', 'refHash', 'sku', 'nombre').limit(300);
         if (last) q = q.startAfter(last);
         const s = await q.get();
         if (s.empty) break;
         s.forEach(d => {
-            const c = String((d.data() || {}).categoria || '').trim();
+            const v = d.data() || {};
+            const c = String(v.categoria || '').trim();
             if (c) conteos[c] = (conteos[c] || 0) + 1;
+            if (v.refHash) CAT_CACHE.hashes.add(String(v.refHash));
+            if (v.sku) CAT_CACHE.hashes.add('SKU:' + String(v.sku).slice(0, 40));
+            const nl = flashLimpiaNombre(v.nombre);
+            if (nl) CAT_CACHE.nombres.add(nl);
         });
+        leidos += s.size;
         last = s.docs[s.docs.length - 1];
         if (s.size < 300) break;
     }
+    CAT_CACHE.conteos = conteos;
+    CAT_CACHE.escaneoTs = Date.now();
+    console.log('[LLENADO-CATEGORIAS] escaneo completo: ' + leidos + ' productos leidos (valen por 12 horas)');
     return conteos;
+}
+
+async function catConteoReal() {
+    if (CAT_CACHE.conteos && (Date.now() - CAT_CACHE.escaneoTs) < CAT_CACHE.TTL) return CAT_CACHE.conteos;
+    if (CAT_CACHE.escaneando) {
+        for (let i = 0; i < 12 && CAT_CACHE.escaneando; i++) await new Promise(r => setTimeout(r, 5000));
+        if (CAT_CACHE.conteos) return CAT_CACHE.conteos;
+    }
+    CAT_CACHE.escaneando = true;
+    try {
+        return await catEscaneoCompleto();
+    } catch (eE) {
+        if (CAT_CACHE.conteos) {
+            console.log('[LLENADO-CATEGORIAS] cuota no dejo escanear: uso el conteo que ya tenia en memoria');
+            return CAT_CACHE.conteos;
+        }
+        throw eE;
+    } finally { CAT_CACHE.escaneando = false; }
 }
 
 /* UNA tanda de llenado para UNA categoria: publica hasta CAT_TAM_MAX productos
@@ -8812,8 +8858,10 @@ async function catTanda(categoria, meta, tam) {
     const falta0 = meta - actuales0;
     if (falta0 <= 0) return { ok: true, completo: true, categoria, actuales: actuales0, meta, publicados: 0, nota: 'meta alcanzada' };
 
-    const hashes = new Set(); const nombres = new Set();
-    await flashUsadosDeLaTienda(hashes, nombres);
+    /* [V9.9.2] sets de anti-duplicado COMPARTIDOS en memoria (cero lecturas):
+       lo publicado aqui mismo entra al instante y las siguientes tandas ya lo ven */
+    const hashes = CAT_CACHE.hashes;
+    const nombres = CAT_CACHE.nombres;
 
     let token = '';
     try { token = await getCJToken(); } catch (eT) { token = ''; }
@@ -8915,6 +8963,7 @@ async function catTanda(categoria, meta, tam) {
         }
     }
     const nuevoTotal = actuales0 + publicados;
+    if (CAT_CACHE.conteos) CAT_CACHE.conteos[categoria] = nuevoTotal;   /* conteo vivo sin re-escanear */
     return { ok: true, categoria, publicados, actuales: actuales0, nuevoTotal, meta, falta: Math.max(0, meta - nuevoTotal), kwPaginas: paginas, nota, muestra: mostrados };
 }
 
@@ -8929,7 +8978,7 @@ app.get('/admin-categoria-estado', async (req, res) => {
             return { categoria: cat, actuales, meta: CAT_META, falta: Math.max(0, CAT_META - actuales), llenarAuto: actuales < 100, precioMax: b.precioMax };
         }).sort((a, b) => a.actuales - b.actuales);
         const extra = Object.keys(conteos).filter(c => !CAT_KW[c]).map(c => ({ categoria: c, actuales: conteos[c], meta: CAT_META, falta: Math.max(0, CAT_META - conteos[c]), llenarAuto: conteos[c] < 100, precioMax: null }));
-        res.json({ success: true, meta: CAT_META, version: 'CATEGORIAS v9.9.1 2026-12-15', auto: catAutoEstado(), categorias: lista, extra });
+        res.json({ success: true, meta: CAT_META, version: 'CATEGORIAS v9.9.2 2026-12-15', auto: catAutoEstado(), categorias: lista, extra });
     } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
@@ -8974,7 +9023,9 @@ function catAutoEstado() {
         enTanda: CAT_AUTO.enTanda,
         pausadaHasta: CAT_AUTO.pausadaHasta ? new Date(CAT_AUTO.pausadaHasta).toISOString() : '',
         ultima: CAT_AUTO.ultima,
-        tandas: CAT_AUTO.hechas
+        tandas: CAT_AUTO.hechas,
+        cacheMin: CAT_CACHE.escaneoTs ? Math.round((Date.now() - CAT_CACHE.escaneoTs) / 60000) : -1,
+        productosVistos: CAT_CACHE.hashes.size
     };
 }
 
@@ -8983,7 +9034,20 @@ async function catAutoVuelta() {
     if (Date.now() < CAT_AUTO.pausadaHasta) return;
     if (!firestore) return;
     let conteos = {};
-    try { conteos = await catConteoReal(); } catch (eC) { return; }
+    try { conteos = await catConteoReal(); }
+    catch (eC) {
+        /* cuota de lecturas agotada y sin memoria previa: pauso 20 minutos */
+        CAT_AUTO.pausadaHasta = Date.now() + 20 * 60 * 1000;
+        console.log('[LLENADO-CATEGORIAS] no puedo leer el catalogo (cuota): pauso el autopiloto 20 minutos');
+        return;
+    }
+    /* sonda barata de cuota (1 lectura): si la cuota sigue muerta, ni intento tanda */
+    try { await firestore.collection('productos').select('categoria').limit(1).get(); }
+    catch (eP) {
+        CAT_AUTO.pausadaHasta = Date.now() + 20 * 60 * 1000;
+        console.log('[LLENADO-CATEGORIAS] cuota de Firebase sin reanimarse: pauso el autopiloto 20 minutos');
+        return;
+    }
     /* Alberto (2026-12-15): llenar SOLO las categorias con menos de 100 productos, hasta 300 */
     const pendientes = Object.keys(CAT_KW)
         .map(c => ({ c, actuales: conteos[c] || 0, falta: CAT_META - (conteos[c] || 0) }))
