@@ -2041,7 +2041,7 @@ app.get('/admin-cj-pendientes', verificarAdminOClave, async (req, res) => {
 
 app.get('/', (req, res) => res.json({ 
     success: true, 
-    message: 'Bonü Backend v8.0 - Producción Completa', 
+    message: 'Bonü Backend v9.9.1 - Producción Completa (llenador de categorías)', 
     env: NODE_ENV,
     timestamp: new Date().toISOString()
 }));
@@ -2986,7 +2986,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v9.9-CATEGORIAS 2026-12-15',
+    version: 'v9.9.1-CATEGORIAS 2026-12-15',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -8593,21 +8593,16 @@ app.post('/admin-ae-score', async (req, res) => {
 /* ========== [V8.8-FIXES 2026-12-14] fin ========== */
 
 
-/* ========== MANEJO DE ERRORES ========== */
-app.use((req, res) => res.status(404).json({ error: 'Endpoint no encontrado' }));
-
-app.use((err, req, res, next) => {
-    console.error('❌ Error:', err.stack);
-    res.status(500).json({ 
-        success: false, 
-        error: NODE_ENV === 'production' ? 'Error interno del servidor' : err.message 
-    });
-});
+/* ========== MANEJO DE ERRORES ==========
+   [V9.9.1 FIX 2026-12-15] El bloqueador 404 y el manejador de errores se
+   movieron AL FINAL del archivo. En la v9.9 estaban aquí y dejaban SIN
+   ACCESO a las rutas nuevas del llenador (/admin-categoria-estado y
+   /admin-categoria-tanda) y a toda ruta registrada después de este punto. */
 
 /* ========== ARRANQUE ========== */
 server.listen(PORT, '0.0.0.0', () => {
     console.log('==================================================');
-    console.log('✅ Bonü Backend v8.1 - PRODUCCIÓN COMPLETA (AliExpress FIX aplicado)');
+    console.log('✅ Bonü Backend v9.9.1 - PRODUCCIÓN COMPLETA (llenador de categorías activo)');
     console.log(`📡 Puerto: ${PORT}`);
     console.log(`🌍 Entorno: ${NODE_ENV}`);
     console.log(`🔥 Firestore: ${firestore ? '✅ CONECTADO' : '❌ NO DISPONIBLE'}`);
@@ -8631,6 +8626,7 @@ server.listen(PORT, '0.0.0.0', () => {
     console.log('==================================================');
     iniciarAutoreparador();
     setTimeout(() => { try { flashArranque(); } catch (eF) { /* silencioso */ } }, 25000);
+    setTimeout(() => { try { categoriasArranque(); } catch (eC) { /* silencioso */ } }, 45000);
 });
 
 process.on('SIGTERM', () => {
@@ -8930,20 +8926,23 @@ app.get('/admin-categoria-estado', async (req, res) => {
         const lista = Object.keys(CAT_KW).map(cat => {
             const actuales = conteos[cat] || 0;
             const b = catBandas(cat);
-            return { categoria: cat, actuales, meta: CAT_META, falta: Math.max(0, CAT_META - actuales), precioMax: b.precioMax };
+            return { categoria: cat, actuales, meta: CAT_META, falta: Math.max(0, CAT_META - actuales), llenarAuto: actuales < 100, precioMax: b.precioMax };
         }).sort((a, b) => a.actuales - b.actuales);
-        const extra = Object.keys(conteos).filter(c => !CAT_KW[c]).map(c => ({ categoria: c, actuales: conteos[c], meta: CAT_META, falta: Math.max(0, CAT_META - conteos[c]), precioMax: null }));
-        res.json({ success: true, meta: CAT_META, version: 'CATEGORIAS v9.9 2026-12-15', categorias: lista, extra });
+        const extra = Object.keys(conteos).filter(c => !CAT_KW[c]).map(c => ({ categoria: c, actuales: conteos[c], meta: CAT_META, falta: Math.max(0, CAT_META - conteos[c]), llenarAuto: conteos[c] < 100, precioMax: null }));
+        res.json({ success: true, meta: CAT_META, version: 'CATEGORIAS v9.9.1 2026-12-15', auto: catAutoEstado(), categorias: lista, extra });
     } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
 app.post('/admin-categoria-tanda', async (req, res) => {
     if (!flashClaveOk(req) && !(await esAdminReq(req))) return res.status(403).json({ success: false, error: 'No autorizado' });
+    if (CAT_AUTO.enTanda) return res.status(429).json({ success: false, error: 'hay una tanda en proceso, espera unos segundos' });
+    CAT_AUTO.enTanda = true;
     try {
         const r = await catTanda((req.body || {}).categoria, (req.body || {}).meta, (req.body || {}).tamano);
         invalidarCacheProductos();
         res.json(Object.assign({ success: !!r.ok }, r));
     } catch (e) { res.status(500).json({ success: false, error: e.message }); }
+    finally { CAT_AUTO.enTanda = false; }
 });
 /* ========== [V9.9 LLENADOR DE CATEGORIAS] fin ========== */
 
@@ -8959,3 +8958,84 @@ try {
     console.log('[AGENTE BONU] no se pudo cargar (el backend sigue normal):', e && e.message ? e.message : e);
 }
 /* ========== [AGENTE WHATSAPP BONU 2026-11-30] fin ========== */
+
+
+/* ========== [V9.9.1 AUTOPILOTO DE LLENADO 2026-12-15] inicio ========== */
+/* El LEEME de la v9.9 prometia llenado solo ("sin que hagas nada"). Este
+   autopiloto lo cumple: cada 10 minutos llena UNA tanda de la categoria mas
+   vacia, SOLO de las categorias con menos de 100 productos (lo que pidio
+   Alberto), hasta 300 cada una. Si hay una tanda manual corriendo, espera.
+   Cuota de Firebase agotada -> pausa 30 min. CJ caido -> pausa 15 min. */
+const CAT_AUTO = { timer: null, enTanda: false, pausadaHasta: 0, ultima: '', hechas: 0, iniciado: false };
+
+function catAutoEstado() {
+    return {
+        activo: !!CAT_AUTO.timer,
+        enTanda: CAT_AUTO.enTanda,
+        pausadaHasta: CAT_AUTO.pausadaHasta ? new Date(CAT_AUTO.pausadaHasta).toISOString() : '',
+        ultima: CAT_AUTO.ultima,
+        tandas: CAT_AUTO.hechas
+    };
+}
+
+async function catAutoVuelta() {
+    if (CAT_AUTO.enTanda) return;
+    if (Date.now() < CAT_AUTO.pausadaHasta) return;
+    if (!firestore) return;
+    let conteos = {};
+    try { conteos = await catConteoReal(); } catch (eC) { return; }
+    /* Alberto (2026-12-15): llenar SOLO las categorias con menos de 100 productos, hasta 300 */
+    const pendientes = Object.keys(CAT_KW)
+        .map(c => ({ c, actuales: conteos[c] || 0, falta: CAT_META - (conteos[c] || 0) }))
+        .filter(x => x.falta > 0 && x.actuales < 100)
+        .sort((a, b) => b.falta - a.falta);
+    if (!pendientes.length) {
+        console.log('[LLENADO-CATEGORIAS] COMPLETO: todas las categorias con menos de 100 llegaron a ' + CAT_META + '. Autopiloto se apaga.');
+        if (CAT_AUTO.timer) { clearInterval(CAT_AUTO.timer); CAT_AUTO.timer = null; }
+        return;
+    }
+    const objetivo = pendientes[0];
+    CAT_AUTO.enTanda = true;
+    try {
+        const r = await catTanda(objetivo.c, CAT_META, 22);
+        CAT_AUTO.hechas++;
+        CAT_AUTO.ultima = objetivo.c + ' +' + (r.publicados || 0) + ' -> ' + (r.nuevoTotal || (objetivo.actuales + (r.publicados || 0))) + '/' + CAT_META;
+        console.log('[LLENADO-CATEGORIAS] tanda automatica: ' + CAT_AUTO.ultima);
+        const nota = String(r.nota || '');
+        if (/CUOTA_FIREBASE|RESOURCE_EXHAUSTED/i.test(nota)) {
+            CAT_AUTO.pausadaHasta = Date.now() + 30 * 60 * 1000;
+            console.log('[LLENADO-CATEGORIAS] cuota de Firebase agotada: pauso el autopiloto 30 minutos');
+        } else if (/CJ_FALLA|sin token CJ/i.test(nota)) {
+            CAT_AUTO.pausadaHasta = Date.now() + 15 * 60 * 1000;
+            console.log('[LLENADO-CATEGORIAS] CJ no respondio: pauso el autopiloto 15 minutos');
+        }
+    } catch (eT) {
+        CAT_AUTO.pausadaHasta = Date.now() + 10 * 60 * 1000;
+        console.log('[LLENADO-CATEGORIAS] error en tanda automatica, pauso 10 min:', eT && eT.message ? eT.message : eT);
+    } finally {
+        CAT_AUTO.enTanda = false;
+    }
+    try { invalidarCacheProductos(); } catch (eI) { /* silencioso */ }
+}
+
+function categoriasArranque() {
+    if (CAT_AUTO.iniciado) return;
+    CAT_AUTO.iniciado = true;
+    if (!firestore) { console.log('[LLENADO-CATEGORIAS] arranque sin Firestore: el autopiloto queda apagado'); return; }
+    console.log('[LLENADO-CATEGORIAS] autopiloto ACTIVO: cada 10 min lleno la categoria mas vacia (meta 300, solo las de menos de 100)');
+    CAT_AUTO.timer = setInterval(catAutoVuelta, 10 * 60 * 1000);
+    setTimeout(catAutoVuelta, 60000);
+}
+/* ========== [V9.9.1 AUTOPILOTO DE LLENADO] fin ========== */
+
+
+/* ========== MANEJO DE ERRORES (AL FINAL - fix v9.9.1) ========== */
+app.use((req, res) => res.status(404).json({ error: 'Endpoint no encontrado' }));
+
+app.use((err, req, res, next) => {
+    console.error('❌ Error:', err.stack);
+    res.status(500).json({
+        success: false,
+        error: NODE_ENV === 'production' ? 'Error interno del servidor' : err.message
+    });
+});
