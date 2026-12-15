@@ -1401,6 +1401,12 @@ app.post('/api/checkout', checkoutLimiter, async (req, res) => {
         }
         
         const prod = prodDoc.data();
+        /* [FASTSALES v9.9.3 - CANDADO DEL MIÉRCOLES] los productos Fast Sales SOLO se
+           pueden comprar el miércoles (hora CDMX). Regla de Alberto: fuera de ese día
+           el backend rechaza el pedido aunque alguien tenga el enlace del producto. */
+        if (String((prod && prod.tipo) || '') === 'FastSales' && !fastSalesEsMiercoles()) {
+            return res.status(403).json({ success: false, error: '⚡ Fast Sales abre SOLO los miércoles. Estos productos solo se pueden comprar ese día.' });
+        }
         /* [OCULTAR-PROV 2026-12-10] el costo real del proveedor vive en la colección
            privada (no en el doc público). Para la caja de 4 cuentas se une aquí. */
         const privProd = await leePriv(item.id);
@@ -2991,7 +2997,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v9.9.2-CATEGORIAS 2026-12-15',
+    version: 'v9.9.3-FASTSALES 2026-12-15',
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -3114,6 +3120,9 @@ app.get('/api/products', async (req, res) => {
             
             snapshot.forEach(doc => {
                 const data = doc.data();
+                /* [FASTSALES v9.9.3] los Miércoles Amarillos no se mezclan con el catálogo
+                   general: salen SOLO por su sección el miércoles (o para el admin). */
+                if (!adminPide && String((data && data.tipo) || '') === 'FastSales' && !(tipo === 'FastSales' && fastSalesEsMiercoles())) return;
                 // Optimizar imágenes con Cloudinary
                 const optimizedData = getOptimizedProductImages(data);
                 /* [SHARE-IMG 2026-11-19] id REAL al final: algunos productos guardan un campo "id"
@@ -8607,7 +8616,7 @@ app.post('/admin-ae-score', async (req, res) => {
 /* ========== ARRANQUE ========== */
 server.listen(PORT, '0.0.0.0', () => {
     console.log('==================================================');
-    console.log('✅ Bonü Backend v9.9.2 - PRODUCCIÓN COMPLETA (llenador con presupuesto de lecturas)');
+    console.log('✅ Bonü Backend v9.9.3 - PRODUCCIÓN COMPLETA (Fast Sales miércoles amarillos + llenador de categorías)');
     console.log(`📡 Puerto: ${PORT}`);
     console.log(`🌍 Entorno: ${NODE_ENV}`);
     console.log(`🔥 Firestore: ${firestore ? '✅ CONECTADO' : '❌ NO DISPONIBLE'}`);
@@ -8632,6 +8641,7 @@ server.listen(PORT, '0.0.0.0', () => {
     iniciarAutoreparador();
     setTimeout(() => { try { flashArranque(); } catch (eF) { /* silencioso */ } }, 25000);
     setTimeout(() => { try { categoriasArranque(); } catch (eC) { /* silencioso */ } }, 45000);
+    setTimeout(() => { try { fastSalesArranque(); } catch (eFSa) { /* silencioso */ } }, 35000);
 });
 
 process.on('SIGTERM', () => {
@@ -8978,7 +8988,7 @@ app.get('/admin-categoria-estado', async (req, res) => {
             return { categoria: cat, actuales, meta: CAT_META, falta: Math.max(0, CAT_META - actuales), llenarAuto: actuales < 100, precioMax: b.precioMax };
         }).sort((a, b) => a.actuales - b.actuales);
         const extra = Object.keys(conteos).filter(c => !CAT_KW[c]).map(c => ({ categoria: c, actuales: conteos[c], meta: CAT_META, falta: Math.max(0, CAT_META - conteos[c]), llenarAuto: conteos[c] < 100, precioMax: null }));
-        res.json({ success: true, meta: CAT_META, version: 'CATEGORIAS v9.9.2 2026-12-15', auto: catAutoEstado(), categorias: lista, extra });
+        res.json({ success: true, meta: CAT_META, version: 'CATEGORIAS v9.9.3 2026-12-15', auto: catAutoEstado(), categorias: lista, extra });
     } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
@@ -9091,6 +9101,306 @@ function categoriasArranque() {
     setTimeout(catAutoVuelta, 60000);
 }
 /* ========== [V9.9.1 AUTOPILOTO DE LLENADO] fin ========== */
+
+
+
+/* ========== [V9.9.3 FAST SALES - MIÉRCOLES AMARILLOS 2026-12-15] inicio ========== */
+/* Pedido directo de Alberto (2026-12-15):
+   - Sección exclusiva FAST SALES que SOLO abre los MIÉRCOLES (hora CDMX),
+     desde el botón amarillo "Fast Sales" del header.
+   - Exclusivamente: tecnología, gym, herramientas, gadgets, audífonos, ropa,
+     calzados, celulares, bocinas, cosas para la casa, maquillajes, belleza,
+     fajas, medias, calcetas, ropa interior H/M, carteras, bolsas de mujer,
+     bolsas deportivas, planchas, secadoras y rizadoras de cabello, freidoras
+     de aire, licuadoras, pantalones, pans deportivo H/M, ropa de niño y niña,
+     accesorios de auto, belleza H/M, estantes y cosas de jardín.
+   - SOLO productos que con LA FÓRMULA DEL DUEÑO
+     (costo_mxn*2/0.95 + envio_mxn, redondeo .99) queden DEBAJO de $700 MXN.
+   - Se muestran y se pueden comprar SOLO el miércoles (candado también en el
+     checkout: fuera de miércoles el backend rechaza el pedido).
+   Publicación: tipo 'FastSales' en la misma colección productos (misma mecánica
+   del llenador de categorías), subcategoría de Alberto en fsCategoria. */
+
+const FS_META = 120;             /* meta del estanque Fast Sales */
+const FS_TAM_MAX = 16;           /* máximo publicado por tanda (cuida cuota y CJ) */
+const FS_PAGINAS_MAX = 8;        /* páginas CJ por tanda */
+const FS_PRECIO_MAX = 700;       /* regla de Alberto: TODO debajo de $700 MXN */
+const FS_COSTO_USD_MIN = 0.30;   /* piso anti-chatarra de siempre */
+const FS_COSTO_USD_MAX = 16.0;   /* techo de costo; el filtro REAL es la fórmula (< $700) */
+const FS_DOC = 'fast_sales_estado';
+const FS_PING_MIN = 30 * 60 * 1000;   /* el estanque se rellena cada 30 minutos */
+
+/* subcategorías Fast Sales de Alberto -> categoria OFICIAL de la tienda + palabras EN de CJ */
+const FS_KW = [
+    { sub: 'Tecnología', cat: 'Tecnología', kw: ['wireless earbuds', 'smart watch', 'power bank', 'usb hub', 'phone gadgets'] },
+    { sub: 'Audífonos', cat: 'Tecnología', kw: ['bluetooth headphones', 'earbuds charging case', 'gaming headset', 'earphones sport'] },
+    { sub: 'Celulares y accesorios', cat: 'Celulares y Accesorios', kw: ['phone case', 'phone holder', 'screen protector', 'phone charger cable', 'phone ring holder'] },
+    { sub: 'Gadgets', cat: 'Gadgets y bocinas', kw: ['mini projector', 'led strip light', 'wireless charger', 'smart ring gadget', 'portable fan'] },
+    { sub: 'Bocinas', cat: 'Gadgets y bocinas', kw: ['bluetooth speaker', 'party speaker', 'soundbar speaker', 'mini speaker portable'] },
+    { sub: 'Herramientas', cat: 'Herramientas', kw: ['tool set', 'screwdriver kit', 'drill bits set', 'multimeter digital', 'measuring tape'] },
+    { sub: 'Gym', cat: 'Equipo de gym', kw: ['resistance bands', 'yoga mat', 'ab roller', 'jump rope fitness', 'kettlebell'] },
+    { sub: 'Ropa de gym', cat: 'Ropa de gym', kw: ['gym leggings', 'sports bra', 'workout tank top', 'gym shorts men'] },
+    { sub: 'Ropa de mujer', cat: 'Ropa de mujer', kw: ['women dress', 'women blouse', 'women skirt', 'women cardigan'] },
+    { sub: 'Ropa de hombre', cat: 'Ropa de hombre', kw: ['men t-shirt', 'men polo shirt', 'men hoodie', 'men jacket'] },
+    { sub: 'Pantalones', cat: 'Ropa de hombre', kw: ['men pants casual', 'women pants high waist', 'cargo pants men', 'women leggings pants'] },
+    { sub: 'Pans deportivo', cat: 'Ropa de gym', kw: ['men sweatpants', 'women joggers pants', 'men shorts sports', 'tracksuit set'] },
+    { sub: 'Ropa de niños', cat: 'Ropa de niños', kw: ['kids clothes', 'baby romper', 'children dress', 'kids t-shirt', 'kids pajamas'] },
+    { sub: 'Calzados', cat: 'Calzado de hombre', kw: ['men sneakers', 'women sneakers', 'women sandals', 'men running shoes', 'women flats shoes'] },
+    { sub: 'Ropa interior hombre', cat: 'Ropa de hombre', kw: ['men underwear', 'men boxers cotton', 'men briefs pack'] },
+    { sub: 'Ropa interior mujer', cat: 'Ropa de mujer', kw: ['women underwear set', 'women bra set', 'women panties cotton'] },
+    { sub: 'Medias y calcetas', cat: 'Accesorios para hombre', kw: ['men socks cotton', 'women socks cute', 'compression socks', 'ankle socks pack'] },
+    { sub: 'Carteras y bolsas', cat: 'Bolsas', kw: ['women handbag', 'crossbody bag', 'clutch bag evening', 'women shoulder bag'] },
+    { sub: 'Bolsas deportivas', cat: 'Bolsas', kw: ['gym bag', 'duffel bag sports', 'sports bag training', 'fitness bag women'] },
+    { sub: 'Fajas', cat: 'Fajas', kw: ['waist trainer', 'body shaper', 'slimming belt', 'shapewear bodysuit'] },
+    { sub: 'Maquillajes', cat: 'Belleza y maquillajes', kw: ['lipstick makeup', 'eyeshadow palette', 'makeup brush set', 'makeup sponge', 'nail polish'] },
+    { sub: 'Belleza', cat: 'Belleza y maquillajes', kw: ['face cream', 'facial serum', 'nail kit manicure', 'beauty mirror led'] },
+    { sub: 'Belleza hombre y mujer', cat: 'Belleza y maquillajes', kw: ['face mask skincare', 'beard trimmer men', 'men grooming kit', 'blackhead remover'] },
+    { sub: 'Planchas de cabello', cat: 'Belleza y maquillajes', kw: ['hair straightener', 'flat iron hair', 'hair straightener brush'] },
+    { sub: 'Secadoras de cabello', cat: 'Belleza y maquillajes', kw: ['hair dryer', 'blow dryer professional', 'hair dryer diffuser'] },
+    { sub: 'Rizadoras de cabello', cat: 'Belleza y maquillajes', kw: ['hair curler', 'curling iron', 'automatic hair curler', 'hair waver curling'] },
+    { sub: 'Freidoras de aire', cat: 'Electrodomésticos', kw: ['air fryer', 'air fryer oven', 'electric air fryer digital'] },
+    { sub: 'Licuadoras', cat: 'Electrodomésticos', kw: ['blender kitchen', 'portable blender', 'juicer blender electric'] },
+    { sub: 'Para la casa', cat: 'Hogar y jardín', kw: ['home organizer', 'storage box home', 'wall decor home', 'kitchen organizer rack'] },
+    { sub: 'Estantes', cat: 'Muebles de casa', kw: ['storage shelf', 'bookshelf home', 'shoe rack', 'wall shelf floating'] },
+    { sub: 'Jardín', cat: 'Hogar y jardín', kw: ['garden tool set', 'plant pot', 'watering can garden', 'solar lamp garden'] },
+    { sub: 'Accesorios de auto', cat: 'Accesorios para auto', kw: ['car phone holder', 'car charger', 'car led light', 'dash cam', 'car seat organizer'] }
+];
+
+let fsEstado = { total: 0, i: 0, parado: false, enTanda: false, pausadaHasta: 0, ultima: '', iniciado: false, timer: null };
+
+/* ¿qué día es HOY en CDMX? (0=domingo ... 3=miércoles) */
+function fastSalesDiaCDMX() {
+    try {
+        const p = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Mexico_City', weekday: 'short' }).format(new Date());
+        return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].indexOf(p);
+    } catch (e) {
+        return new Date(Date.now() - 6 * 3600 * 1000).getUTCDay();  /* CDMX = UTC-6 fijo */
+    }
+}
+function fastSalesEsMiercoles() { return fastSalesDiaCDMX() === 3; }
+
+async function fsLeeEstado() {
+    try {
+        const d = await firestore.collection('config').doc(FS_DOC).get();
+        if (d.exists) {
+            const v = d.data() || {};
+            fsEstado.total = parseInt(v.total, 10) || 0;
+            fsEstado.i = parseInt(v.i, 10) || 0;
+            fsEstado.parado = v.parado === true;
+        }
+    } catch (e) { /* sin estado previo: arranca en cero */ }
+}
+async function fsGuardaEstado() {
+    try {
+        await firestore.collection('config').doc(FS_DOC).set({ total: fsEstado.total, i: fsEstado.i, parado: fsEstado.parado, actualizado: new Date().toISOString() }, { merge: true });
+    } catch (e) { /* la siguiente tanda lo guarda */ }
+}
+
+/* UNA tanda Fast Sales: publica hasta FS_TAM_MAX productos NUEVOS que con la
+   fórmula del dueño queden debajo de $700 MXN. Anti-duplicado COMPARTIDO con
+   el llenador de categorías (CAT_CACHE: cero lecturas extra de Firebase). */
+async function fsTanda(tam) {
+    if (!firestore) return { ok: false, nota: 'Firestore no disponible' };
+    tam = Math.min(FS_TAM_MAX, Math.max(1, parseInt(tam) || FS_TAM_MAX));
+    await fsLeeEstado();
+    if (fsEstado.total >= FS_META) return { ok: true, completo: true, total: fsEstado.total, publicados: 0, nota: 'estanque completo (' + FS_META + ')' };
+    const hashes = CAT_CACHE.hashes;
+    const nombres = CAT_CACHE.nombres;
+    let token = '';
+    try { token = await getCJToken(); } catch (eT) { token = ''; }
+    if (!token) return { ok: false, total: fsEstado.total, nota: 'sin token CJ' };
+    let publicados = 0, nota = '', paginas = 0, mostrados = [];
+    for (let v = 0; v < FS_KW.length * 2 && paginas < FS_PAGINAS_MAX && publicados < tam && fsEstado.total + publicados < FS_META; v++) {
+        const entrada = FS_KW[(fsEstado.i + v) % FS_KW.length];
+        const kw = entrada.kw[(new Date().getDate() + v) % entrada.kw.length];
+        const pageNum = 1 + (v % 4);
+        paginas++;
+        try {
+            const r = await fetch(`${CJ_API_URL}/product/list?productNameEn=${encodeURIComponent(kw)}&minPrice=${FS_COSTO_USD_MIN}&maxPrice=${FS_COSTO_USD_MAX}&pageNum=${pageNum}&pageSize=40`, { headers: { 'CJ-Access-Token': token } });
+            if (!r.ok) { nota = 'CJ_FALLA:HTTP ' + r.status; break; }
+            const d = await r.json();
+            const lista = (d && d.code === 200 && d.data && Array.isArray(d.data.list)) ? d.data.list : [];
+            for (const p of lista) {
+                if (publicados >= tam) break;
+                if (fsEstado.total + publicados >= FS_META) break;
+                const pidL = String(p.pid || '').trim();
+                const skuL = String(p.productSku || p.sku || '').trim();
+                if (!pidL && !skuL) continue;
+                if (hashes.has(hashRefPid('CJ' + (pidL || skuL)))) continue;
+                let variantes = [], sku = skuL, precioUsd = parseFloat(p.sellPrice) || 0, vidDef = '';
+                if (pidL) {
+                    try {
+                        const qRes = await fetch(`${CJ_API_URL}/product/query?pid=${encodeURIComponent(pidL)}`, { headers: { 'CJ-Access-Token': token } });
+                        const qData = await qRes.json();
+                        const vs = ((qData.data || {}).variants || []);
+                        variantes = vs.slice(0, 40).filter(x => x.vid).map(x => ({
+                            vid: x.vid, sku: x.variantSku || '', key: x.variantKey || '',
+                            precio: parseFloat(x.variantSellPrice) || 0
+                        }));
+                        const ele = (sku && variantes.find(c => c.sku === sku)) || variantes[0];
+                        if (!ele || !(ele.precio > 0)) continue;
+                        vidDef = ele.vid;
+                        precioUsd = ele.precio;
+                        if (!sku) sku = ele.sku || String(ele.vid);
+                    } catch (eV) { continue; }
+                }
+                if (!sku) continue;
+                if (hashes.has('SKU:' + sku)) continue;
+                if (await skuYaExiste(sku)) { hashes.add('SKU:' + sku); continue; }
+                if (!(precioUsd >= FS_COSTO_USD_MIN && precioUsd <= FS_COSTO_USD_MAX)) continue;
+                const nombre = String(p.productNameEn || p.productName || '').trim();
+                if (!nombre) continue;
+                const nl = flashLimpiaNombre(nombre);
+                if (!nl || nombres.has(nl)) continue;
+                const img = String(p.productImage || '');
+                if (!/^https:/.test(img) || /placehold|picsum|noimage/i.test(img)) continue;
+                /* envío REAL a México (el costo del envío va DENTRO de la fórmula) */
+                const fr = await flEnvioUsd(vidDef);
+                if (!fr) continue;
+                const precio = await flPrecioMxn(precioUsd, fr.usd);   /* LA FÓRMULA DEL DUEÑO */
+                if (!(precio > 0 && precio < FS_PRECIO_MAX)) continue; /* SOLO debajo de $700 */
+                const desc = flashLimpiaHtml(p.productDescription).slice(0, 600) || nombre.slice(0, 240);
+                const productoFinal = {
+                    sku,
+                    /* nombre en español + descripcion ES (herencia v9.8) */
+                    nombre: (flashNombreEs(nombre) || nombre).slice(0, 90),
+                    descripcion: flashDescripcionEs(nombre, entrada.sub),
+                    categoria: entrada.cat,          /* categoria OFICIAL de la tienda */
+                    fsCategoria: entrada.sub,        /* subcategoría Fast Sales de Alberto */
+                    precioFinal: precio,
+                    precioOriginal: Math.round(precio * 1.15 * 100) / 100,
+                    descuento: 13,
+                    stock: parseInt(p.inventory, 10) > 0 ? parseInt(p.inventory, 10) : 100,
+                    tipo: 'FastSales',
+                    rating: 0,
+                    imagenes: [img],
+                    proveedor: 'Bonü',
+                    refHash: hashRefPid('CJ' + (p.pid || sku)),
+                    costoEnvio: 0,
+                    envioGratis: true,
+                    tasaIVA: 16,
+                    fechaAgregado: new Date().toISOString(),
+                    cashbackPromo: 5,
+                    regalo: true,
+                    pctBonuGift: 20,
+                    fsFuente: 'CJ',
+                    textoAuto: true
+                };
+                const docRef = await firestore.collection('productos').add(productoFinal);
+                await firestore.collection('productos_priv').doc(docRef.id).set({
+                    cjPid: String(p.pid || ''), cjVidDefault: vidDef, cjVariantes: variantes,
+                    cjMapeo: vidDef ? 'auto' : 'sin-sku', cjSku: sku, skuPub: sku,
+                    nombrePriv: nombre.slice(0, 90), fechaPriv: new Date().toISOString()
+                }, { merge: true });
+                hashes.add(hashRefPid('CJ' + (p.pid || sku)));
+                hashes.add('SKU:' + sku);
+                nombres.add(nl);
+                publicados++;
+                if (mostrados.length < 6) mostrados.push(productoFinal.nombre);
+            }
+        } catch (eP) {
+            nota = String(eP.message || eP).slice(0, 90);
+            if (/RESOURCE_EXHAUSTED|Quota|exhausted/i.test(nota)) nota = 'CUOTA_FIREBASE:' + nota;
+            break;
+        }
+    }
+    fsEstado.i += Math.max(1, paginas);
+    fsEstado.total += publicados;
+    await fsGuardaEstado();
+    try { invalidarCacheProductos(); } catch (eI) { /* silencioso */ }
+    return { ok: true, publicados, total: fsEstado.total, meta: FS_META, kwPaginas: paginas, nota, muestra: mostrados };
+}
+
+/* Autopiloto del estanque: cada 30 min rellena hasta la meta. Se apaga solo al
+   completar. Cuota de Firebase muerta -> sonda barata y pausa 20 min (igual que
+   el llenador de categorías). */
+function fsAutoVuelta() {
+    if (fsEstado.enTanda) return;
+    if (Date.now() < fsEstado.pausadaHasta) return;
+    if (!firestore) return;
+    if (fsEstado.total >= FS_META) return;
+    fsEstado.enTanda = true;
+    (async () => {
+        try {
+            /* sonda barata de cuota (1 lectura): si la cuota sigue muerta, ni intento */
+            try { await firestore.collection('productos').select('tipo').limit(1).get(); }
+            catch (eP) {
+                fsEstado.pausadaHasta = Date.now() + 20 * 60 * 1000;
+                console.log('[FAST-SALES] cuota de Firebase sin reanimarse: pauso el estanque 20 minutos');
+                return;
+            }
+            const r = await fsTanda(FS_TAM_MAX);
+            fsEstado.ultima = '+' + (r.publicados || 0) + ' -> ' + (r.total || 0) + '/' + FS_META;
+            console.log('[FAST-SALES] tanda automatica: ' + fsEstado.ultima + (r.nota ? ' (' + r.nota + ')' : ''));
+            const nota = String(r.nota || '');
+            if (/CUOTA_FIREBASE|RESOURCE_EXHAUSTED/i.test(nota)) {
+                fsEstado.pausadaHasta = Date.now() + 30 * 60 * 1000;
+                console.log('[FAST-SALES] cuota de Firebase agotada: pauso el estanque 30 minutos');
+            } else if (/CJ_FALLA|sin token CJ/i.test(nota)) {
+                fsEstado.pausadaHasta = Date.now() + 20 * 60 * 1000;
+                console.log('[FAST-SALES] CJ no respondio: pauso el estanque 20 minutos');
+            }
+            if ((r.total || 0) >= FS_META) console.log('[FAST-SALES] estanque completo (' + FS_META + ' productos debajo de $700): el relleno automatico se apaga. El miércoles la sección se abre sola.');
+        } catch (eT) {
+            fsEstado.pausadaHasta = Date.now() + 10 * 60 * 1000;
+            console.log('[FAST-SALES] error en tanda automatica, pauso 10 min:', eT && eT.message ? eT.message : eT);
+        } finally { fsEstado.enTanda = false; }
+    })();
+}
+
+function fastSalesArranque() {
+    if (fsEstado.iniciado) return;
+    fsEstado.iniciado = true;
+    if (!firestore) { console.log('[FAST-SALES] arranque sin Firestore: el estanque queda dormido'); return; }
+    console.log('[FAST-SALES] MIÉRCOLES AMARILLOS activos: relleno el estanque hasta ' + FS_META + ' productos debajo de $700 MXN (la sección abre SOLO los miércoles)');
+    (async () => { await fsLeeEstado(); })();
+    fsEstado.timer = setInterval(fsAutoVuelta, FS_PING_MIN);
+    setTimeout(fsAutoVuelta, 15000);
+}
+
+/* CANDADO PÚBLICO: la API entrega los Fast Sales SOLO el miércoles.
+   Fuera de miércoles NO se lee Firestore (ni una lectura quemada). */
+app.get('/fast-sales', async (req, res) => {
+    const mier = fastSalesEsMiercoles();
+    const meta = {
+        success: true, abierto: mier, dia: fastSalesDiaCDMX(), tipo: 'FastSales',
+        precioMax: FS_PRECIO_MAX, formula: 'costo_mxn*2/0.95 + envio_mxn (redondeo .99)',
+        mensaje: mier ? 'MIÉRCOLES AMARILLOS: Fast Sales está ABIERTO hoy' : 'Fast Sales abre SOLO los miércoles (hora Ciudad de México)'
+    };
+    if (!mier || !firestore) { meta.productos = []; return res.json(meta); }
+    try {
+        const s = await firestore.collection('productos').where('tipo', '==', 'FastSales').limit(200).get();
+        const lista = [];
+        s.forEach(d => { const v = d.data() || {}; v.id = d.id; lista.push(typeof limpiarProductoPublico === 'function' ? limpiarProductoPublico(v) : v); });
+        meta.productos = lista;
+        meta.total = lista.length;
+        res.json(meta);
+    } catch (e) { meta.productos = []; meta.error = e.message; res.json(meta); }
+});
+
+/* Panel de Alberto: estado del estanque */
+app.get('/admin-fast-sales-estado', async (req, res) => {
+    if (!flashClaveOk(req) && !(await esAdminReq(req))) return res.status(403).json({ success: false, error: 'No autorizado' });
+    await fsLeeEstado();
+    res.json({
+        success: true, version: 'FASTSALES v9.9.3 2026-12-15', esMiercoles: fastSalesEsMiercoles(),
+        meta: FS_META, total: fsEstado.total, parado: fsEstado.parado, enTanda: fsEstado.enTanda,
+        pausadaHasta: fsEstado.pausadaHasta ? new Date(fsEstado.pausadaHasta).toISOString() : '',
+        ultima: fsEstado.ultima, precioMax: FS_PRECIO_MAX, subcategorias: FS_KW.map(x => x.sub)
+    });
+});
+app.post('/admin-fast-sales-tanda', async (req, res) => {
+    if (!flashClaveOk(req) && !(await esAdminReq(req))) return res.status(403).json({ success: false, error: 'No autorizado' });
+    if (fsEstado.enTanda) return res.status(429).json({ success: false, error: 'hay una tanda Fast Sales en proceso, espera unos segundos' });
+    fsEstado.enTanda = true;
+    try {
+        const r = await fsTanda((req.body || {}).tamano);
+        invalidarCacheProductos();
+        res.json(Object.assign({ success: !!r.ok }, r));
+    } catch (e) { res.status(500).json({ success: false, error: e.message }); }
+    finally { fsEstado.enTanda = false; }
+});
+/* ========== [V9.9.3 FAST SALES - MIÉRCOLES AMARILLOS] fin ========== */
 
 
 /* ========== MANEJO DE ERRORES (AL FINAL - fix v9.9.1) ========== */
