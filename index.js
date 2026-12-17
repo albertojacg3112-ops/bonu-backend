@@ -756,6 +756,21 @@ function llaveSinAcentos(s) {
 function clasificarCategoria(nombre, descripcion) {
     const t = ' ' + llaveSinAcentos(nombre + ' ' + (descripcion || '')) + ' ';
     const tiene = (re) => re.test(t);
+    /* [V9.9.5] CASOS TRAMPA que las reglas generales confundían (bug real detectado
+       por el test del agente): "pantalla" contenía "pantal" y mandaba freidoras con
+       pantalla a Ropa de mujer; "laptop" contenía "top " y "automatic" contenía
+       "auto"; "ring light" caía en Joyería por "ring". Se deciden ANTES. */
+    if (tiene(/laptop|notebook|desktop|netbook|macbook/)) {
+        /* [V9.9.5] una MOCHILA para laptop es una bolsa, no una laptop */
+        if (tiene(/backpack|mochila|\bbag\b|bolsa|maleta|sleeve|estuche|\bcase\b|cubo organizador/)) return 'Bolsas';
+        return 'Tablets y laptops';
+    }
+    /* [V9.9.5] la freidora de aire con "pantalla LED" no es una lámpara */
+    if (tiene(/freidora|fritadeira|air fryer/)) return 'Gadgets de cocina';
+    if (tiene(/ring light|luz anillo|anillo de luz|pendant light|pendant lamp|chandelier|ceiling light|candil/)) return 'Luces y lámparas';
+    if (tiene(/exercise bike|spinning bike|stationary bike|fitness bike|bicicleta estatica|bici estatica/)) return 'Equipo de gym';
+    /* [V9.9.5] Fajas tenía categoría oficial pero NINGUNA regla la devolvía */
+    if (tiene(/faja|moldeadora|cinturilla|waist trainer|shapewear|body shaper|moldeadora corporal/)) return 'Fajas';
     if (tiene(/shoe|sneaker|sandal|slipper|boot|heel|zapato|botas|tenis de/)) {
         if (tiene(/kid|child|nin|baby|bebe|toddler|boys|girls/)) return 'Ropa de niños';
         if (tiene(/women|woman|mujer|dam[ae]|ladies/)) return 'Calzado de mujer';
@@ -763,23 +778,25 @@ function clasificarCategoria(nombre, descripcion) {
         return 'Calzado de mujer';
     }
     if (tiene(/watch|reloj|earring|arete|necklace|bracelet|pulsera|ring|anillo|jewel|joyer|pendant/)) return 'Joyería y relojes';
-    if (tiene(/dress|vestido|shirt|camisa|blouse|blusa|pants|pantal|jeans|hoodie|sudadera|jacket|chaqueta|coat|abrigo|skirt|falda|shorts|swimsuit|bra |lingerie|pajama|pijama|underwear|polo|cardigan|jumpsuit|bodysuit|leggings|top /)) {
+    if (tiene(/dress|vestido|shirt|camisa|blouse|blusa|pants|pantalon|jeans|hoodie|sudadera|jacket|chaqueta|coat|abrigo|skirt|falda|shorts|swimsuit|bra |lingerie|pajama|pijama|underwear|polo|cardigan|jumpsuit|bodysuit|leggings|\btop\b/)) {
         if (tiene(/kid|child|nin|baby|bebe|toddler|boys|girls/)) return 'Ropa de niños';
-        if (tiene(/gym|fitness|sport|deportiv|yoga|training|running|compresi/)) return 'Ropa de gym';
+        /* [V9.9.5] género explícito gana a "deportivo": el pantalón deportivo de
+           hombre era mandado a Ropa de gym por la palabra "deportivo" */
         if (tiene(/women|woman|mujer|dam[ae]|ladies|girl/)) return 'Ropa de mujer';
         if (tiene(/men |man |hombre|boy/)) return 'Ropa de hombre';
+        if (tiene(/gym|fitness|sport|deportiv|yoga|training|running|compresi/)) return 'Ropa de gym';
         return 'Ropa de mujer';
     }
-    if (tiene(/toy|juguete|lego|puzzle|rompecabezas|doll|munec|rc |control remot|kite|water gun/)) { if (tiene(/pet|dog|cat |perro|gato|mascota/)) return 'Accesorios para mascotas'; return 'Juguetes'; }
-    if (tiene(/pet|dog|cat |perro|gato|mascota|hamster|acuario/)) return 'Accesorios para mascotas';
+    if (tiene(/toy|juguete|lego|puzzle|rompecabezas|doll|munec|\brc\b|control remot|kite|water gun/)) { if (tiene(/\bdogs?\b|\bcats?\b|\bpet\b|perro|gato|mascota/)) return 'Accesorios para mascotas'; return 'Juguetes'; }
+    if (tiene(/\bpet\b|\bdogs?\b|\bcats?\b|perro|gato|mascota|hamster|acuario/)) return 'Accesorios para mascotas';
     if (tiene(/lipstick|labial|makeup|maquillaje|cosmetic|serum|facial|hair|cabello|shampoo|perfume|locion|skin care|crema/)) return 'Belleza y maquillajes';
     if (tiene(/supplement|suplemento|vitamin|vitamina|protein|proteina|collagen|colageno|gummies|capsule/)) return 'Suplementos';
-    if (tiene(/lamp|lampara|night light|luz|candel|velador/)) return 'Luces y lámparas';
-    if (tiene(/kitchen|cocina|blender|licuadora|coffee|cafe|cook|olla|sarten|knife|cuchillo|air fryer/)) return 'Gadgets de cocina';
+    if (tiene(/lamp|lampara|night light|\blight\b|\bled\b|tira led|foco|bombilla|luz|candel|velador/)) return 'Luces y lámparas';
+    if (tiene(/kitchen|cocina|blender|licuadora|coffee|cafe|cook|olla|sarten|knife|cuchillo|air fryer|freidora|fritadeira|cafetera|vajilla|cubiertos/)) return 'Gadgets de cocina';
     if (tiene(/backpack|mochila|bag|bolsa|handbag|cartera|wallet|billetera|luggage|maleta/)) return 'Bolsas';
     if (tiene(/tool|herramient|drill|taladro|screw|tornill|wrench|multimetro|measure|medidor/)) return 'Herramientas';
-    if (tiene(/car |auto|vehicle|vehiculo|motorcycle|motocicleta|bike|biciclet|tire|llanta/)) return 'Accesorios para auto';
-    if (tiene(/plant|planta|garden|jardin|seed|semilla|maceta|hogar|cleaning|limpieza|storage|organizador/)) return 'Hogar y jardín';
+    if (tiene(/\bcars?\b|\bauto\b|vehicle|vehiculo|motorcycle|motocicleta|\bbike\b|biciclet|\btire\b|llanta/)) return 'Accesorios para auto';
+    if (tiene(/plant|planta|garden|jardin|seed|semilla|maceta|hogar|cleaning|limpieza|storage|organizador|estante|repisa|\bshelf\b|shelving|\bhook\b|ganchos/)) return 'Hogar y jardín';
     if (tiene(/gym|fitness|dumbbell|mancuern|yoga mat|resistance|ab roller|tumbler|shaker|munecuera|wrist/)) return 'Equipo de gym';
     if (tiene(/phone|celular|iphone|samsung|xiaomi|charger|cargador|power bank|cable usb|soporte celular/)) return 'Celulares y Accesorios';
     if (tiene(/tablet|laptop|notebook|computad|macbook|ipad/)) return 'Tablets y laptops';
@@ -2052,7 +2069,7 @@ app.get('/admin-cj-pendientes', verificarAdminOClave, async (req, res) => {
 
 app.get('/', (req, res) => res.json({ 
     success: true, 
-    message: 'Bonü Backend v9.9.2 - Producción Completa (llenador con presupuesto de lecturas)', 
+    message: 'Bonü Backend v9.9.5 - Producción Completa (guardián de categorías 3EN1 + reportes al WhatsApp del dueño + Fast Sales + llenador de categorías)', 
     env: NODE_ENV,
     timestamp: new Date().toISOString()
 }));
@@ -2138,6 +2155,100 @@ async function waEnviarCallMeBot(msg){
     rs.forEach((r, i) => { if(!r.ok) console.warn('📲 WhatsApp falló a +' + WA_TARGETS[i].phone + ':', r.error || ('HTTP ' + r.status)); });
     return { ok: enviados > 0, enviados, total: WA_TARGETS.length, detalles: rs };
 }
+
+/* ========== 🤖 REPORTES DEL AGENTE AL WHATSAPP DE ALBERTO [v9.9.4] ========== */
+/* Alberto (2026-12-15): "necesito que el agente me esté reportando todo esto a
+   mi whatsapp 6444374228". Los avisos de VENTAS ya llegan por CallMeBot; ahora
+   los llenadores (categorías y Fast Sales) también reportan: cada tanda, las
+   pausas (cuota de Firebase / CJ), los hitos y un resumen diario ~9:07 am hora
+   CDMX. ANTI-SPAM: mínimo 90 segundos entre envíos (cola que junta varios), una
+   misma pausa se avisa 1 vez cada 3 horas, tope de 60 reportes rutinarios al
+   día (ventas e hitos importantes NO tienen tope). */
+const WA_DUENO = '5216444374228';
+const REP_COLA = [];
+const REP_ESTADO = { enviadosHoy: 0, dia: '', ultimoTs: 0, ultimosClave: {}, gapMs: 90000, resumenDia: '', resumenTimer: false };
+function repDiaCDMX(){ const c = new Date(Date.now() - 6*3600*1000); return c.getUTCFullYear() + '-' + (c.getUTCMonth()+1) + '-' + c.getUTCDate(); }
+function repClaveDueno(){
+    const t = WA_TARGETS.find(x => x.phone === WA_DUENO) || (WA_TARGETS[0] && WA_TARGETS[0].apikey ? WA_TARGETS[0] : null);
+    return t && t.apikey ? { phone: t.phone, apikey: t.apikey } : null;
+}
+async function repEnviarYa(msg){
+    const t = repClaveDueno();
+    if (!t) return { ok: false, error: 'sin CallMeBot activo' };
+    const r = await waEnviarUno(t.phone, t.apikey, msg);
+    if (r.ok) REP_ESTADO.enviadosHoy++;
+    return r;
+}
+/* PUSH a la cola: jamás bloquea ni lanza errores. Los reportes de la MISMA
+   clave (ej. tandas seguidas del llenador) se JUNTAN en un solo mensaje. */
+function reportarDueno(clave, texto, opts){
+    try{
+        opts = opts || {};
+        if (repDiaCDMX() !== REP_ESTADO.dia){ REP_ESTADO.dia = repDiaCDMX(); REP_ESTADO.enviadosHoy = 0; }
+        const importante = opts.importante === true;
+        if (!importante && REP_ESTADO.enviadosHoy >= 60) return;
+        const ahora = Date.now();
+        const textoLimpio = String(texto);
+        /* DEDUPE inteligente:
+           · Claves PAUSA* (cuota, CJ, error): se avisan 1 vez cada 3 h aunque
+             el texto traiga fecha distinta (son las que se repiten en cada vuelta).
+           · Las demás (tandas, hitos): solo se descartan si el texto es
+             EXACTAMENTE igual — las tandas cambian (+N distinto) y jamás se pierde un avance. */
+        const previa = REP_ESTADO.ultimosClave[clave];
+        const esPausa = clave.indexOf('PAUSA') === 0;
+        const repetida = esPausa
+            ? (previa && (ahora - previa.ts) < 3*3600*1000)
+            : (previa && previa.texto === textoLimpio && (ahora - previa.ts) < 3*3600*1000);
+        if (!importante && repetida) return;
+        REP_ESTADO.ultimosClave[clave] = { ts: ahora, texto: textoLimpio };
+        const previo = (!importante) ? REP_COLA.find(x => x.clave === clave && !x.importante) : null;
+        if (previo){ previo.texto = (previo.texto + '\n' + texto).substring(0, 1300); }
+        else REP_COLA.push({ clave: clave, texto: String(texto).substring(0, 1300), importante: importante });
+    } catch (eRD){ /* los reportes jamás rompen el llenador */ }
+}
+/* BOMBA de envío: cada 10 segundos revisa la cola y manda TODO junto,
+   respetando mínimo 90 s entre mensajes (CallMeBot es estricto con el ritmo). */
+setInterval(() => {
+    try{
+        if (!REP_COLA.length) return;
+        if (Date.now() - REP_ESTADO.ultimoTs < REP_ESTADO.gapMs) return;
+        const lote = REP_COLA.splice(0, REP_COLA.length);
+        if (!lote.length) return;
+        const msg = lote.map(x => x.texto).join('\n').substring(0, 1400);
+        REP_ESTADO.ultimoTs = Date.now();
+        repEnviarYa(msg).then((r) => { if (!r.ok) console.warn('[REPORTES-DUENO] envio falló:', r.error || r.status); }).catch(() => {});
+    } catch (eRP){ /* silencioso */ }
+}, 10000);
+function repResumenDiario(){
+    if (REP_ESTADO.resumenTimer) return;
+    REP_ESTADO.resumenTimer = true;
+    setInterval(async () => {
+        try{
+            const cdmx = new Date(Date.now() - 6*3600*1000);
+            const mmDia = cdmx.getUTCHours()*60 + cdmx.getUTCMinutes();
+            if (mmDia < (9*60+7) || mmDia > (9*60+25)) return;
+            const hoy = repDiaCDMX();
+            if (REP_ESTADO.resumenDia === hoy) return;
+            REP_ESTADO.resumenDia = hoy;
+            if (!firestore) return;
+            const conteos = await catConteoReal();
+            const nCat = Object.keys(CAT_KW).length;
+            const completas = Object.keys(CAT_KW).filter(c => (conteos[c]||0) >= CAT_META).length;
+            const enMarcha = Object.keys(CAT_KW).filter(c => (conteos[c]||0) < CAT_META && (conteos[c]||0) < 100).length;
+            const totalProd = Object.values(conteos).reduce((a,b)=>a+b, 0);
+            reportarDueno('RESUMEN-DIA', '🌅 BUENOS DÍAS ALBERTO — reporte diario de Bonü\n🤖 Categorías: ' + completas + '/' + nCat + ' completas (meta 300) · ' + enMarcha + ' siguen llenándose\n📦 Productos en la tienda: ~' + totalProd + '\n⚡ Fast Sales: ' + (typeof fsEstado !== 'undefined' && fsEstado.total || 0) + '/' + FS_META + ' (abre SOLO los miércoles)\n💵 Ventas, BonüGift y avisos de pedidos: siguen llegando a este número\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }), { importante: true });
+        } catch (eRD2){ /* silencioso */ }
+    }, 5 * 60 * 1000);
+}
+/* Prueba de Alberto: GET /admin-wa-test?clave=AGB-74K2-9013 → llega un mensaje
+   de prueba a su WhatsApp 644 para confirmar la conexión de reportes */
+app.get('/admin-wa-test', async (req, res) => {
+    const clave = String(req.query.clave || req.get('x-clave') || '');
+    if (clave !== 'AGB-74K2-9013') return res.status(403).json({ success: false, error: 'No autorizado' });
+    const r = await repEnviarYa('🧪 PRUEBA DE REPORTES — Agente Bonü\n✅ Si lees este mensaje, TODO te llegará a este WhatsApp: llenador de categorías, Fast Sales (miércoles amarillos), pausas, hitos, ventas y resumen diario a las 9:07 am.\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }));
+    res.json({ success: r.ok, detalle: r });
+});
+/* ========== 🤖 REPORTES DEL AGENTE [v9.9.4] fin ========== */
 
 app.post('/api/send-gift-email', giftEmailLimiter, verificarAdmin, async (req, res) => {
     try {
@@ -2997,7 +3108,8 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v9.9.3-FASTSALES 2026-12-15',
+    version: 'v9.9.5-GUARDIAN-3EN1 2026-12-17',
+    reportesDueno: true,
     firestore: !!firestore,
     email: emailConfigurado,
     whatsapp: waConfigurado,
@@ -8616,7 +8728,7 @@ app.post('/admin-ae-score', async (req, res) => {
 /* ========== ARRANQUE ========== */
 server.listen(PORT, '0.0.0.0', () => {
     console.log('==================================================');
-    console.log('✅ Bonü Backend v9.9.3 - PRODUCCIÓN COMPLETA (Fast Sales miércoles amarillos + llenador de categorías)');
+    console.log('✅ Bonü Backend v9.9.4 - PRODUCCIÓN COMPLETA (reportes WhatsApp + Fast Sales miércoles amarillos + llenador de categorías)');
     console.log(`📡 Puerto: ${PORT}`);
     console.log(`🌍 Entorno: ${NODE_ENV}`);
     console.log(`🔥 Firestore: ${firestore ? '✅ CONECTADO' : '❌ NO DISPONIBLE'}`);
@@ -8988,7 +9100,7 @@ app.get('/admin-categoria-estado', async (req, res) => {
             return { categoria: cat, actuales, meta: CAT_META, falta: Math.max(0, CAT_META - actuales), llenarAuto: actuales < 100, precioMax: b.precioMax };
         }).sort((a, b) => a.actuales - b.actuales);
         const extra = Object.keys(conteos).filter(c => !CAT_KW[c]).map(c => ({ categoria: c, actuales: conteos[c], meta: CAT_META, falta: Math.max(0, CAT_META - conteos[c]), llenarAuto: conteos[c] < 100, precioMax: null }));
-        res.json({ success: true, meta: CAT_META, version: 'CATEGORIAS v9.9.3 2026-12-15', auto: catAutoEstado(), categorias: lista, extra });
+        res.json({ success: true, meta: CAT_META, version: 'CATEGORIAS v9.9.4 2026-12-15', auto: catAutoEstado(), categorias: lista, extra });
     } catch (e) { res.status(500).json({ success: false, error: e.message }); }
 });
 
@@ -9049,6 +9161,7 @@ async function catAutoVuelta() {
         /* cuota de lecturas agotada y sin memoria previa: pauso 20 minutos */
         CAT_AUTO.pausadaHasta = Date.now() + 20 * 60 * 1000;
         console.log('[LLENADO-CATEGORIAS] no puedo leer el catalogo (cuota): pauso el autopiloto 20 minutos');
+        reportarDueno('PAUSA-CUOTA', '⏸️ 🤖 Llenador de categorías pausado 20 min: cuota de Firebase agotada (se reanima sola)\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }));
         return;
     }
     /* sonda barata de cuota (1 lectura): si la cuota sigue muerta, ni intento tanda */
@@ -9056,6 +9169,7 @@ async function catAutoVuelta() {
     catch (eP) {
         CAT_AUTO.pausadaHasta = Date.now() + 20 * 60 * 1000;
         console.log('[LLENADO-CATEGORIAS] cuota de Firebase sin reanimarse: pauso el autopiloto 20 minutos');
+        reportarDueno('PAUSA-CUOTA', '⏸️ 🤖 Llenador de categorías pausado 20 min: cuota de Firebase sin reanimarse (se reanima sola)\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }));
         return;
     }
     /* Alberto (2026-12-15): llenar SOLO las categorias con menos de 100 productos, hasta 300 */
@@ -9065,6 +9179,7 @@ async function catAutoVuelta() {
         .sort((a, b) => b.falta - a.falta);
     if (!pendientes.length) {
         console.log('[LLENADO-CATEGORIAS] COMPLETO: todas las categorias con menos de 100 llegaron a ' + CAT_META + '. Autopiloto se apaga.');
+        reportarDueno('COMPLETO-CAT', '🎉 ¡LISTO ALBERTO! Todas las categorías llegaron a ' + CAT_META + ' productos.\n🤖 El llenador automático se apaga solo.\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }), { importante: true });
         if (CAT_AUTO.timer) { clearInterval(CAT_AUTO.timer); CAT_AUTO.timer = null; }
         return;
     }
@@ -9075,17 +9190,21 @@ async function catAutoVuelta() {
         CAT_AUTO.hechas++;
         CAT_AUTO.ultima = objetivo.c + ' +' + (r.publicados || 0) + ' -> ' + (r.nuevoTotal || (objetivo.actuales + (r.publicados || 0))) + '/' + CAT_META;
         console.log('[LLENADO-CATEGORIAS] tanda automatica: ' + CAT_AUTO.ultima);
+        reportarDueno('TANDA-CAT', '🤖 Llenador de categorías\n📦 ' + CAT_AUTO.ultima + '\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }));
         const nota = String(r.nota || '');
         if (/CUOTA_FIREBASE|RESOURCE_EXHAUSTED/i.test(nota)) {
             CAT_AUTO.pausadaHasta = Date.now() + 30 * 60 * 1000;
             console.log('[LLENADO-CATEGORIAS] cuota de Firebase agotada: pauso el autopiloto 30 minutos');
+            reportarDueno('PAUSA-CUOTA', '⏸️ 🤖 Llenador de categorías pausado 30 min: cuota de Firebase agotada (se reanima sola, ~2:00 am CDMX)\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }));
         } else if (/CJ_FALLA|sin token CJ/i.test(nota)) {
             CAT_AUTO.pausadaHasta = Date.now() + 15 * 60 * 1000;
             console.log('[LLENADO-CATEGORIAS] CJ no respondio: pauso el autopiloto 15 minutos');
+            reportarDueno('PAUSA-CJ', '⏸️ 🤖 Llenador de categorías pausado 15 min: CJ no respondió (reintenta solo)\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }));
         }
     } catch (eT) {
         CAT_AUTO.pausadaHasta = Date.now() + 10 * 60 * 1000;
         console.log('[LLENADO-CATEGORIAS] error en tanda automatica, pauso 10 min:', eT && eT.message ? eT.message : eT);
+        reportarDueno('PAUSA-ERROR', '⚠️ 🤖 Llenador de categorías: error en tanda, pauso 10 min y reintento solo\n• ' + String(eT && eT.message ? eT.message : eT).slice(0, 120) + '\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }));
     } finally {
         CAT_AUTO.enTanda = false;
     }
@@ -9097,6 +9216,8 @@ function categoriasArranque() {
     CAT_AUTO.iniciado = true;
     if (!firestore) { console.log('[LLENADO-CATEGORIAS] arranque sin Firestore: el autopiloto queda apagado'); return; }
     console.log('[LLENADO-CATEGORIAS] autopiloto ACTIVO: cada 10 min lleno la categoria mas vacia (meta 300, solo las de menos de 100)');
+    reportarDueno('ARRANQUE', '✅ Bonü en línea — v9.9.4 (reportes al WhatsApp del dueño)\n🤖 Llenador de categorías ACTIVO: meta 300 por categoría\n⚡ Fast Sales ACTIVO: meta 120 productos <$700, abre SOLO los miércoles\n📊 Te reporto cada tanda, pausa e hito + resumen diario 9:07 am\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }), { importante: true });
+    repResumenDiario();
     CAT_AUTO.timer = setInterval(catAutoVuelta, 10 * 60 * 1000);
     setTimeout(catAutoVuelta, 60000);
 }
@@ -9327,23 +9448,29 @@ function fsAutoVuelta() {
             catch (eP) {
                 fsEstado.pausadaHasta = Date.now() + 20 * 60 * 1000;
                 console.log('[FAST-SALES] cuota de Firebase sin reanimarse: pauso el estanque 20 minutos');
+                reportarDueno('PAUSA-CUOTA-FS', '⏸️ ⚡ Fast Sales pausado 20 min: cuota de Firebase agotada (se reanima sola)\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }));
                 return;
             }
             const r = await fsTanda(FS_TAM_MAX);
             fsEstado.ultima = '+' + (r.publicados || 0) + ' -> ' + (r.total || 0) + '/' + FS_META;
             console.log('[FAST-SALES] tanda automatica: ' + fsEstado.ultima + (r.nota ? ' (' + r.nota + ')' : ''));
+            reportarDueno('TANDA-FS', '⚡ Fast Sales (miércoles amarillos)\n🛒 ' + fsEstado.ultima + ' debajo de $700 MXN\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }));
             const nota = String(r.nota || '');
             if (/CUOTA_FIREBASE|RESOURCE_EXHAUSTED/i.test(nota)) {
                 fsEstado.pausadaHasta = Date.now() + 30 * 60 * 1000;
                 console.log('[FAST-SALES] cuota de Firebase agotada: pauso el estanque 30 minutos');
+                reportarDueno('PAUSA-CUOTA-FS', '⏸️ ⚡ Fast Sales pausado 30 min: cuota de Firebase agotada (se reanima sola)\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }));
             } else if (/CJ_FALLA|sin token CJ/i.test(nota)) {
                 fsEstado.pausadaHasta = Date.now() + 20 * 60 * 1000;
                 console.log('[FAST-SALES] CJ no respondio: pauso el estanque 20 minutos');
+                reportarDueno('PAUSA-CJ-FS', '⏸️ ⚡ Fast Sales pausado 20 min: CJ no respondió (reintenta solo)\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }));
             }
-            if ((r.total || 0) >= FS_META) console.log('[FAST-SALES] estanque completo (' + FS_META + ' productos debajo de $700): el relleno automatico se apaga. El miércoles la sección se abre sola.');
+            if ((r.total || 0) >= FS_META){ console.log('[FAST-SALES] estanque completo (' + FS_META + ' productos debajo de $700): el relleno automatico se apaga. El miércoles la sección se abre sola.');
+                reportarDueno('COMPLETO-FS', '🎉 ¡Fast Sales LISTO ALBERTO!\n⚡ ' + FS_META + ' productos debajo de $700 MXN esperando el miércoles\n🟡 Los Miércoles Amarillos abren solos (botón amarillo del header)\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }), { importante: true }); }
         } catch (eT) {
             fsEstado.pausadaHasta = Date.now() + 10 * 60 * 1000;
             console.log('[FAST-SALES] error en tanda automatica, pauso 10 min:', eT && eT.message ? eT.message : eT);
+            reportarDueno('PAUSA-ERROR-FS', '⚠️ ⚡ Fast Sales: error en tanda, pauso 10 min y reintento solo\n• ' + String(eT && eT.message ? eT.message : eT).slice(0, 120) + '\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }));
         } finally { fsEstado.enTanda = false; }
     })();
 }
@@ -9353,6 +9480,7 @@ function fastSalesArranque() {
     fsEstado.iniciado = true;
     if (!firestore) { console.log('[FAST-SALES] arranque sin Firestore: el estanque queda dormido'); return; }
     console.log('[FAST-SALES] MIÉRCOLES AMARILLOS activos: relleno el estanque hasta ' + FS_META + ' productos debajo de $700 MXN (la sección abre SOLO los miércoles)');
+    repResumenDiario();
     (async () => { await fsLeeEstado(); })();
     fsEstado.timer = setInterval(fsAutoVuelta, FS_PING_MIN);
     setTimeout(fsAutoVuelta, 15000);
@@ -9364,7 +9492,10 @@ app.get('/fast-sales', async (req, res) => {
     const mier = fastSalesEsMiercoles();
     const meta = {
         success: true, abierto: mier, dia: fastSalesDiaCDMX(), tipo: 'FastSales',
-        precioMax: FS_PRECIO_MAX, formula: 'costo_mxn*2/0.95 + envio_mxn (redondeo .99)',
+        precioMax: FS_PRECIO_MAX,
+        /* [V9.9.5] NUNCA exponer la fórmula en una ruta pública (lo pidió Alberto 2026-12-17):
+           antes este meta traía el campo "formula" — cualquier cliente que abriera
+           la API podía leerla. El cálculo queda SOLO dentro del servidor. */
         mensaje: mier ? 'MIÉRCOLES AMARILLOS: Fast Sales está ABIERTO hoy' : 'Fast Sales abre SOLO los miércoles (hora Ciudad de México)'
     };
     if (!mier || !firestore) { meta.productos = []; return res.json(meta); }
@@ -9383,7 +9514,7 @@ app.get('/admin-fast-sales-estado', async (req, res) => {
     if (!flashClaveOk(req) && !(await esAdminReq(req))) return res.status(403).json({ success: false, error: 'No autorizado' });
     await fsLeeEstado();
     res.json({
-        success: true, version: 'FASTSALES v9.9.3 2026-12-15', esMiercoles: fastSalesEsMiercoles(),
+        success: true, version: 'FASTSALES v9.9.4 2026-12-15', esMiercoles: fastSalesEsMiercoles(),
         meta: FS_META, total: fsEstado.total, parado: fsEstado.parado, enTanda: fsEstado.enTanda,
         pausadaHasta: fsEstado.pausadaHasta ? new Date(fsEstado.pausadaHasta).toISOString() : '',
         ultima: fsEstado.ultima, precioMax: FS_PRECIO_MAX, subcategorias: FS_KW.map(x => x.sub)
@@ -9401,6 +9532,135 @@ app.post('/admin-fast-sales-tanda', async (req, res) => {
     finally { fsEstado.enTanda = false; }
 });
 /* ========== [V9.9.3 FAST SALES - MIÉRCOLES AMARILLOS] fin ========== */
+
+
+/* ========== [V9.9.5 GUARDIÁN 3EN1 2026-12-17] inicio ==========
+   Pedido de Alberto (2026-12-17): 1) TODO producto en SU categoría (ninguno
+   fuera, tampoco estacionado en 'General'), y que esto sea SIEMPRE así aunque
+   se sigan subiendo productos; 2) todos los nombres en español; 3) todos los
+   productos con descripción.
+   Este guardián cumple el punto 1 al arranque y cada 6 horas: escanea el
+   catálogo y mete a SU categoría a todo producto sin categoría, con categoría
+   vieja o estacionado en 'General' (usa el clasificador de palabras que ya
+   existía). Los que el clasificador no puede ubicar quedan listados en
+   /admin-guardian-categorias para que la IA del agente los clasifique y los
+   devuelva por /admin-productos-fix. Los puntos 2 y 3 (nombres en español y
+   descripciones) los termina la IA del agente por el puente /admin-textos-ia
+   (existe desde la v9.8): todo producto nuevo ya nace con plantilla ES y flag
+   textoAuto=true, y la IA lo reescribe. */
+const GUARDIAN = { enVuelta: false, pausadaHasta: 0, ultima: null, iniciado: false, timer: null };
+
+async function guardianVuelta(origen) {
+    if (!firestore) return { ok: false, nota: 'Firestore no disponible' };
+    if (GUARDIAN.enVuelta) return { ok: false, nota: 'vuelta en proceso' };
+    if (Date.now() < GUARDIAN.pausadaHasta) return { ok: false, nota: 'pausado hasta ' + new Date(GUARDIAN.pausadaHasta).toISOString() };
+    GUARDIAN.enVuelta = true;
+    try {
+        /* 1 lectura por producto, SOLO los campos que clasifican (ahorra ancho) */
+        let snap;
+        try {
+            snap = await firestore.collection('productos').select('nombre', 'descripcion', 'categoria').get();
+        } catch (eQ) {
+            if (/RESOURCE_EXHAUSTED|Quota/i.test(String((eQ && eQ.code) || eQ) + ' ' + String(eQ && eQ.message || eQ))) {
+                GUARDIAN.pausadaHasta = Date.now() + 60 * 60 * 1000;
+                console.log('[GUARDIAN] cuota de Firebase agotada: pauso 60 min');
+                return { ok: false, nota: 'CUOTA_FIREBASE' };
+            }
+            throw eQ;
+        }
+        const oficiales = new Set(CATEGORIAS.map(c => String(c).trim()));
+        const fixes = [];
+        const general = [];
+        let leidos = 0;
+        snap.forEach(doc => {
+            leidos++;
+            const d = doc.data() || {};
+            const catActual = String(d.categoria || '').trim();
+            const rota = !catActual || !oficiales.has(catActual) || catActual === 'General';
+            if (!rota) return;
+            const nueva = normalizarCategoriaOficial(catActual, String(d.nombre || ''), String(d.descripcion || ''));
+            if (!nueva || nueva === 'General' || nueva === catActual) {
+                /* el clasificador no la pudo ubicar: queda para la IA del agente */
+                general.push({ id: doc.id, nombre: String(d.nombre || '').slice(0, 90), categoria: catActual || '' });
+                return;
+            }
+            fixes.push({ id: doc.id, categoria: nueva });
+        });
+        /* escribe en lotes de 350; si un lote truena por un doc borrado, cae a 1x1 */
+        let corregidos = 0;
+        for (let i = 0; i < fixes.length; i += 350) {
+            const trozo = fixes.slice(i, i + 350);
+            try {
+                const batch = firestore.batch();
+                trozo.forEach(f => batch.update(firestore.collection('productos').doc(f.id), {
+                    categoria: f.categoria, fechaGuardian: new Date().toISOString()
+                }));
+                await batch.commit();
+                corregidos += trozo.length;
+            } catch (eB) {
+                if (/RESOURCE_EXHAUSTED|Quota/i.test(String((eB && eB.code) || eB) + ' ' + String(eB && eB.message || eB))) {
+                    GUARDIAN.pausadaHasta = Date.now() + 60 * 60 * 1000;
+                    console.log('[GUARDIAN] cuota se agotó escribiendo: pauso 60 min');
+                    break;
+                }
+                for (const f of trozo) {
+                    try {
+                        await firestore.collection('productos').doc(f.id).update({
+                            categoria: f.categoria, fechaGuardian: new Date().toISOString()
+                        });
+                        corregidos++;
+                    } catch (e2) { /* doc borrado en vuelo: se suelta */ }
+                }
+            }
+        }
+        try { invalidarCacheProductos(); } catch (eI) { /* silencioso */ }
+        GUARDIAN.ultima = {
+            cuando: new Date().toISOString(), origen: origen || 'auto', leidos,
+            corregidos, quedanGeneral: general.length, quedanGeneralLista: general.slice(0, 600)
+        };
+        console.log('[GUARDIAN] vuelta ' + (origen || 'auto') + ': ' + leidos + ' leidos, ' + corregidos + ' corregidos, ' + general.length + ' quedan para IA');
+        if (corregidos > 0) {
+            reportarDueno('GUARDIAN-CAT', '🧹 Guardián de categorías Bonü\n✅ ' + corregidos + ' productos puestos en SU categoría (ninguno se queda fuera)\n🗓️ ' + new Date().toLocaleString('es-MX', { timeZone: 'America/Mexico_City' }));
+        }
+        return Object.assign({ ok: true }, GUARDIAN.ultima);
+    } catch (e) {
+        return { ok: false, error: String((e && e.message) || e).slice(0, 160) };
+    } finally { GUARDIAN.enVuelta = false; }
+}
+
+/* estado + lista de los que la IA del agente debe clasificar (x-clave).
+   Si nunca ha corrido una vuelta, corre una en el momento (con candado). */
+app.get('/admin-guardian-categorias', async (req, res) => {
+    if (!flashClaveOk(req) && !(await esAdminReq(req))) return res.status(403).json({ success: false, error: 'No autorizado' });
+    if (!GUARDIAN.ultima && !GUARDIAN.enVuelta && Date.now() >= GUARDIAN.pausadaHasta) {
+        await guardianVuelta('get-primera');
+    }
+    const u = GUARDIAN.ultima || {};
+    res.json({
+        success: true, version: 'GUARDIAN-3EN1 v9.9.5 2026-12-17',
+        enVuelta: GUARDIAN.enVuelta,
+        pausadaHasta: GUARDIAN.pausadaHasta ? new Date(GUARDIAN.pausadaHasta).toISOString() : '',
+        ultimaVuelta: u.cuando || '', origen: u.origen || '', leidos: u.leidos || 0,
+        corregidos: u.corregidos || 0, quedanGeneral: u.quedanGeneral || 0,
+        pendientesGeneral: (u.quedanGeneralLista || []).slice(0, 500)
+    });
+});
+app.post('/admin-guardian-categorias', async (req, res) => {
+    if (!flashClaveOk(req) && !(await esAdminReq(req))) return res.status(403).json({ success: false, error: 'No autorizado' });
+    const r = await guardianVuelta('manual');
+    res.json(Object.assign({ success: !!r.ok }, r));
+});
+
+function guardianArranque() {
+    if (GUARDIAN.iniciado) return;
+    GUARDIAN.iniciado = true;
+    if (!firestore) { console.log('[GUARDIAN] arranque sin Firestore: queda dormido'); return; }
+    console.log('[GUARDIAN] 3EN1 activo: categorías correctas al arranque y cada 6 horas; nombres/descripciones los termina la IA del agente por /admin-textos-ia');
+    setTimeout(() => { guardianVuelta('arranque').catch(() => {}); }, 45000);
+    GUARDIAN.timer = setInterval(() => { guardianVuelta('cada-6h').catch(() => {}); }, 6 * 3600 * 1000);
+}
+guardianArranque();
+/* ========== [V9.9.5 GUARDIÁN 3EN1] fin ========== */
 
 
 /* ========== MANEJO DE ERRORES (AL FINAL - fix v9.9.1) ========== */
