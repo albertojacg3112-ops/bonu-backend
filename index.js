@@ -1,3 +1,10 @@
+// index.js - Bonü Backend v9.9.6-DESCRIPCIONES-LARGAS 2026-12-20 (base v9.9.5-GUARDIAN-3EN1)
+// [V9.9.6] Pedido de Alberto: descripciones DETALLADAS (~2,000 caracteres, como su ejemplo
+// del set de karaoke). 3 cambios quirúrgicos: (1) /admin-textos-ia acepta hasta 4,000
+// caracteres (antes recortaba a 900 — por eso las descripciones salían cortas);
+// (2) el detector de pendientes marca también 'desc-corta' (texto presente pero corto,
+// < 600 caracteres) para que la IA las reescriba DETALLADAS; (3) cada pendiente lleva
+// su texto actual como material base para que la IA NO invente datos.
 // index.js - Bonü Backend v8.1 PRODUCCIÓN COMPLETA (Checkout API + Dashboard + WebSocket + Auditoría + Reportes)
 // v8.1: FIXES AliExpress — firma HMAC-SHA256 correcta, ciclo de tokens con expiraciones,
 // callback OAuth /api/aliexpress/callback, token desde Firestore (no env var) y mapeo real de campos del producto.
@@ -3108,7 +3115,7 @@ app.post('/api/notify-register', waLimiter, async (req, res) => {
 
 app.get('/api/status', (req, res) => res.json({
     success: true,
-    version: 'v9.9.5-GUARDIAN-3EN1 2026-12-17',
+    version: 'v9.9.6-DESCRIPCIONES-LARGAS 2026-12-20',
     reportesDueno: true,
     firestore: !!firestore,
     email: emailConfigurado,
@@ -8571,13 +8578,17 @@ app.get('/admin-textos-ia/pendientes', async (req, res) => {
             let motivo = '';
             if (!desc || desc.length < 40 || desc.toLowerCase().includes(BOILER)) motivo = 'desc-vacia';
             else if (textoEsRoto(desc)) motivo = 'desc-ingles';
+            else if (desc.length < 600) motivo = 'desc-corta';
             if (!motivo && textoEsRoto(nombre)) motivo = 'nombre-ingles';
             if (!motivo && d.textoAuto === true) motivo = 'texto-auto';
             if (motivo) pend.push({ id: doc.id, nombre: nombre.slice(0, 90), categoria: String(d.categoria || ''),
-                precio: Number(d.precioFinal) || 0, tipo: String(d.tipo || ''), motivo });
+                precio: Number(d.precioFinal) || 0, tipo: String(d.tipo || ''), motivo,
+                /* [V9.9.6] material base: la IA usa ESTOS datos reales (incluido el texto
+                   original de CJ con especificaciones) y no inventa datos que no estén. */
+                desc: desc.slice(0, 1200) });
         });
-        /* primero lo feo (vacio/ingles), luego lo que solo hay que pulir */
-        const rango = { 'desc-vacia': 0, 'desc-ingles': 1, 'nombre-ingles': 2, 'texto-auto': 3 };
+        /* primero lo feo (vacio/ingles), luego lo que hay que detallar */
+        const rango = { 'desc-vacia': 0, 'desc-ingles': 1, 'nombre-ingles': 2, 'texto-auto': 3, 'desc-corta': 4 };
         pend.sort((a, b) => (rango[a.motivo] || 9) - (rango[b.motivo] || 9));
         res.json({ success: true, total: pend.length, pendientes: pend.slice(0, max) });
     } catch (e) {
@@ -8596,7 +8607,7 @@ app.post('/admin-textos-ia', async (req, res) => {
         for (const it of items) {
             const id = String(it.id || '').trim();
             const nombre = String(it.nombre || '').trim().slice(0, 90);
-            const desc = String(it.descripcion || '').trim().slice(0, 900);
+            const desc = String(it.descripcion || '').trim().slice(0, 4000); /* [V9.9.6] antes 900: recortaba las descripciones detalladas de Alberto */
             if (!id || (!nombre && !desc)) { resultados.push({ id, ok: false, error: 'sin datos utiles' }); continue; }
             try {
                 const patch = { textoAuto: false, fechaTextos: new Date().toISOString() };
@@ -9637,7 +9648,7 @@ app.get('/admin-guardian-categorias', async (req, res) => {
     }
     const u = GUARDIAN.ultima || {};
     res.json({
-        success: true, version: 'GUARDIAN-3EN1 v9.9.5 2026-12-17',
+        success: true, version: 'GUARDIAN-3EN1 v9.9.6 2026-12-20',
         enVuelta: GUARDIAN.enVuelta,
         pausadaHasta: GUARDIAN.pausadaHasta ? new Date(GUARDIAN.pausadaHasta).toISOString() : '',
         ultimaVuelta: u.cuando || '', origen: u.origen || '', leidos: u.leidos || 0,
